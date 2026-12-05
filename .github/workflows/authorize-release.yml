@@ -21,7 +21,7 @@ on:
         required: true
         type: string
       controller_certificate_b64:
-        description: Base64 of the controller's one-time public PEM certificate
+        description: Base64 of the controller's one-time ML-KEM-1024 public PEM certificate
         required: true
         type: string
 

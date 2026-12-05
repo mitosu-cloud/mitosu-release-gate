@@ -16,7 +16,7 @@ and independently verifies every private release fact before it may act.
 2. An operator dispatches `Authorize release` with the version, source commit,
    and private build run ID.
 3. GitHub pauses at the protected `agent-release-approve` environment.
-4. The private controller supplies a one-time UUID and RSA public certificate.
+4. The private controller supplies a one-time UUID and an ML-KEM-1024 recipient certificate.
    After review, an isolated self-hosted approval runner creates the canonical
    request, asks GitHub for an OIDC token bound to its digest, and encrypts the
    token to that one-time certificate without writing it to disk.
@@ -56,6 +56,12 @@ Never add repository secrets, private source, product artifacts, deployment
 credentials, signing credentials, or a pull-request-triggered job targeting the
 approval runner. Never reuse either public-repository runner for a private
 repository or a trusted workload.
+
+## Controller and runner qualification
+
+Use OpenSSL 3.6 or later with ML-KEM-1024 and CMS KEMRecipientInfo support on the approval and CI runners and on the private controller. Before requesting a token, the workflow encrypts a public test message using the selected certificate and profile. The interoperability tests exercise the executable named `openssl` on `PATH`. Generate a new ML-KEM-1024 key for each pending operation on the controller. Issue its X.509 recipient certificate using a separate signing key. The request binds the exact PEM certificate to the controller UUID and the OIDC audience.
+
+The controller must accept the v2 sealed envelope only for its pending request. It must verify a single ML-KEM-1024 recipient, HKDF-SHA256, AES-256 key wrap and AES-256-GCM authenticated encryption. Process decrypted bytes only after CMS authentication succeeds. Continue verifying the GitHub signature, request digest, claims, review and replay ledger before acting. Qualify both release and promotion with the controller before enabling the updated workflows. [ML-KEM in CMS](https://www.rfc-editor.org/rfc/rfc9936.html)
 
 ## Local checks
 

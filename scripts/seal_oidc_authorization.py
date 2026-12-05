@@ -8,8 +8,8 @@ import base64
 import hashlib
 import json
 import os
-import re
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -19,7 +19,7 @@ from typing import Any
 
 ISSUER = "https://token.actions.githubusercontent.com"
 AUDIENCE_PREFIX = "urn:mitosu:release-gate:v1:"
-ENVELOPE_SCHEMA = "io.mitosu.sealed-release-authorization/v1"
+ENVELOPE_SCHEMA = "io.mitosu.sealed-release-authorization/v2"
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REQUEST_BYTES = 64 * 1024
 
@@ -72,7 +72,7 @@ def _validate_request(
     )
     if hashlib.sha256(certificate).hexdigest() != expected_certificate_digest:
         raise RuntimeError("controller certificate is not bound to the request")
-    return request_bytes, digest
+    return certificate, digest
 
 
 def _validate_certificate(certificate_path: Path) -> None:
@@ -112,9 +112,8 @@ def _validate_certificate(certificate_path: Path) -> None:
         check=False,
         timeout=10,
     )
-    bit_match = re.search(rb"Public-Key:\s*\(([0-9]+) bit\)", details.stdout)
-    if details.returncode != 0 or not bit_match or int(bit_match.group(1)) < 3072:
-        raise RuntimeError("controller certificate must contain an RSA key of 3072+ bits")
+    if details.returncode != 0 or b"ML-KEM-1024 Public-Key:" not in details.stdout.splitlines():
+        raise RuntimeError("controller certificate must contain an ML-KEM-1024 public key")
 
 
 def _fetch_token(audience: str) -> str:
@@ -167,6 +166,24 @@ def _fetch_token(audience: str) -> str:
     return token
 
 
+def _encrypt(plaintext: bytes, recipient: Path) -> bytes:
+    result = subprocess.run(
+        [
+            "openssl", "cms", "-encrypt", "-binary", "-aes-256-gcm",
+            "-outform", "DER", "-aes256-wrap", "-recip", str(recipient),
+            "-recip_kdf", "HKDF-SHA256",
+        ],
+        input=plaintext,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=15,
+    )
+    if result.returncode != 0 or not result.stdout:
+        raise RuntimeError("OpenSSL failed to encrypt with the required CMS recipient profile")
+    return result.stdout
+
+
 def _seal(
     token: str,
     digest: str,
@@ -180,31 +197,13 @@ def _seal(
             "schema": ENVELOPE_SCHEMA,
         }
     )
+    ciphertext = _encrypt(plaintext, certificate_path)
     output_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(output_path.parent, 0o700)
     descriptor = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as output:
-            result = subprocess.run(
-                [
-                    "openssl",
-                    "cms",
-                    "-encrypt",
-                    "-binary",
-                    "-aes-256-gcm",
-                    "-outform",
-                    "DER",
-                    str(certificate_path),
-                ],
-                input=plaintext,
-                stdout=output,
-                stderr=subprocess.PIPE,
-                check=False,
-                timeout=15,
-            )
-        if result.returncode != 0 or output_path.stat().st_size == 0:
-            output_path.unlink(missing_ok=True)
-            raise RuntimeError("failed to encrypt the authorization envelope")
+            output.write(ciphertext)
     except BaseException:
         output_path.unlink(missing_ok=True)
         raise
@@ -218,12 +217,18 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     arguments = parser.parse_args()
 
-    _, digest = _validate_request(
+    certificate, digest = _validate_request(
         arguments.request, arguments.certificate, arguments.audience
     )
-    _validate_certificate(arguments.certificate)
-    token = _fetch_token(arguments.audience)
-    _seal(token, digest, arguments.certificate, arguments.output)
+    # Validate and encrypt to the exact bytes authenticated by the request.
+    with tempfile.TemporaryDirectory() as directory:
+        recipient = Path(directory) / "recipient.pem"
+        recipient.write_bytes(certificate)
+        _validate_certificate(recipient)
+        # Some providers support ML-KEM keys without CMS KEMRecipientInfo.
+        _encrypt(b"CMS recipient preflight", recipient)
+        token = _fetch_token(arguments.audience)
+        _seal(token, digest, recipient, arguments.output)
 
 
 if __name__ == "__main__":

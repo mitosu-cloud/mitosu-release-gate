@@ -20,7 +20,10 @@
   "maximum_clock_skew_seconds": 30,
   "controller_encryption": {
     "format": "CMS AuthEnvelopedData DER with AES-256-GCM",
-    "minimum_rsa_bits": 3072,
+    "envelope_schema": "io.mitosu.sealed-release-authorization/v2",
+    "recipient": "ML-KEM-1024",
+    "kdf": "HKDF-SHA256",
+    "key_wrap": "AES-256-WRAP",
     "certificate_is_one_time": true,
     "private_key_must_not_leave_controller": true
   },
