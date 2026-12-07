@@ -31,24 +31,46 @@ class SealingTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
-        self.issuer = self.directory / "issuer.pem"
-        self.authority = self.directory / "authority.pem"
-        openssl("req", "-new", "-x509", "-newkey", "ML-DSA-87", "-noenc",
-                "-subj", "/CN=Disposable issuer", "-keyout", self.issuer,
-                "-out", self.authority, "-days", "1")
+        self.authority, self.issuer = self.create_authority("ML-DSA-87")
+        environment = patch.dict(os.environ, {
+            sealer.AUTHORITY_ENV: base64.b64encode(self.authority.read_bytes()).decode(),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
 
-    def recipient(self, algorithm: str) -> tuple[Path, Path]:
+    def create_authority(self, algorithm: str) -> tuple[Path, Path]:
+        directory = Path(tempfile.mkdtemp(dir=self.directory))
+        key = directory / "issuer.pem"
+        authority = directory / "authority.pem"
+        openssl("req", "-new", "-x509", "-newkey", algorithm, "-noenc",
+                "-subj", "/CN=Disposable issuer", "-keyout", key, "-out", authority,
+                "-days", "1", "-addext", "basicConstraints=critical,CA:true,pathlen:0",
+                "-addext", "keyUsage=critical,keyCertSign",
+                "-addext", "subjectKeyIdentifier=hash")
+        return authority, key
+
+    def recipient(
+        self, algorithm: str, authority: Path | None = None, issuer: Path | None = None
+    ) -> tuple[Path, Path]:
         directory = Path(tempfile.mkdtemp(dir=self.directory))
         key = directory / "private.pem"
         public = directory / "public.pem"
         certificate = directory / "recipient.pem"
+        extensions = directory / "extensions.cnf"
+        extensions.write_text(
+            "basicConstraints=critical,CA:false\n"
+            "keyUsage=critical,keyEncipherment\n"
+            "authorityKeyIdentifier=keyid:always\n",
+            encoding="ascii",
+        )
         if algorithm == "RSA":
             openssl("genpkey", "-algorithm", algorithm, "-pkeyopt", "rsa_keygen_bits:3072", "-out", key)
         else:
             openssl("genpkey", "-algorithm", algorithm, "-out", key)
         openssl("pkey", "-in", key, "-pubout", "-out", public)
         openssl("x509", "-new", "-force_pubkey", public, "-subj", "/CN=Controller",
-                "-CA", self.authority, "-CAkey", self.issuer, "-set_serial", str(uuid.uuid4().int),
+                "-CA", authority or self.authority, "-CAkey", issuer or self.issuer,
+                "-set_serial", str(uuid.uuid4().int), "-extfile", extensions,
                 "-days", "1", "-out", certificate)
         return certificate, key
 
@@ -164,6 +186,36 @@ class SealingTests(unittest.TestCase):
                 self.seal(bundle, audience)
             mint.assert_not_called()
         self.assertFalse((bundle / "authorization.cms").exists())
+
+    def test_rejects_recipient_signed_by_unrelated_authority_before_minting(self) -> None:
+        authority, issuer = self.create_authority("ML-DSA-87")
+        certificate, _ = self.recipient("ML-KEM-1024", authority, issuer)
+        for kind in ("release", "promotion"):
+            with self.subTest(kind=kind):
+                bundle, audience = self.bundle(kind, certificate)
+                with patch.object(sealer, "_fetch_token") as mint:
+                    with self.assertRaisesRegex(RuntimeError, "pinned authority"):
+                        self.seal(bundle, audience)
+                    mint.assert_not_called()
+                self.assertFalse((bundle / "authorization.cms").exists())
+
+    def test_rejects_missing_classical_or_multiple_pins_before_minting(self) -> None:
+        classical, issuer = self.create_authority("ED25519")
+        certificate, _ = self.recipient("ML-KEM-1024", classical, issuer)
+        for pem, error in (
+            (b"", "authority certificate is required"),
+            (classical.read_bytes(), "ML-DSA-87"),
+            (self.authority.read_bytes() + classical.read_bytes(), "single PEM certificate"),
+        ):
+            with self.subTest(error=error):
+                pin = base64.b64encode(pem).decode()
+                bundle, audience = self.bundle("release", certificate)
+                with patch.dict(os.environ, {sealer.AUTHORITY_ENV: pin}):
+                    with patch.object(sealer, "_fetch_token") as mint:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            self.seal(bundle, audience)
+                        mint.assert_not_called()
+                self.assertFalse((bundle / "authorization.cms").exists())
 
 
 if __name__ == "__main__":

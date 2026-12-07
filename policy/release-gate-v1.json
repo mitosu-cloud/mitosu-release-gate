@@ -22,6 +22,8 @@
     "format": "CMS AuthEnvelopedData DER with AES-256-GCM",
     "envelope_schema": "io.mitosu.sealed-release-authorization/v2",
     "recipient": "ML-KEM-1024",
+    "recipient_authority": "ML-DSA-87",
+    "recipient_authority_variable": "MITOSU_RELEASE_RECIPIENT_CA_B64",
     "kdf": "HKDF-SHA256",
     "key_wrap": "AES-256-WRAP",
     "certificate_is_one_time": true,

@@ -61,6 +61,7 @@ def check_approval_workflow(name: str, environment: str, text: str) -> None:
         "persist-credentials: false",
         "inputs.controller_request_id",
         "seal_oidc_authorization.py",
+        "MITOSU_RELEASE_RECIPIENT_CA_B64: ${{ vars.MITOSU_RELEASE_RECIPIENT_CA_B64 }}",
         "authorization/authorization.cms",
         "retention-days: 1",
     )

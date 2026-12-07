@@ -67,6 +67,7 @@ jobs:
       - name: Mint and seal digest-bound GitHub identity
         env:
           MITOSU_OIDC_AUDIENCE: ${{ steps.request.outputs.audience }}
+          MITOSU_RELEASE_RECIPIENT_CA_B64: ${{ vars.MITOSU_RELEASE_RECIPIENT_CA_B64 }}
         run: |
           python3 scripts/seal_oidc_authorization.py \
             --audience "$MITOSU_OIDC_AUDIENCE" \

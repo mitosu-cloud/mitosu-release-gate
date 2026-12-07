@@ -63,6 +63,7 @@ authorization cannot promote an artifact.
 | Public artifact is downloaded | It contains CMS ciphertext encrypted to a one-time controller key; the OIDC JWT is never uploaded in plaintext. |
 | Workflow input or shell injection | Inputs enter via quoted environment variables and are accepted only after strict SemVer, hash, UUID, base64, and integer validation. |
 | Request or certificate substitution | OIDC audience binds the canonical request digest; the request binds the exact certificate digest and pending UUID. |
+| A dispatch supplies a valid ML-KEM key from an unrelated issuer | The runner verifies the recipient against the ML-DSA-87 authority configured independently on the protected approval environment before requesting a token. |
 | Replayed approval | Controller atomically consumes `jti`, pending UUID, and run/attempt; all have short expiry. |
 | Gate repository fork or alternate ref | Request generator and controller require immutable repository ID, exact repository, protected `main`, event, workflow ref, and workflow SHA. |
 | Pull request reaches privileged runner | Approval workflows have only `workflow_dispatch` and a `main`-pinned group. CI uses a different repository-restricted group containing only hostile-code runners; both groups use unique labels and isolated disposable VMs. |

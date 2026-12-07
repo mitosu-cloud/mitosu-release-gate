@@ -22,6 +22,7 @@ AUDIENCE_PREFIX = "urn:mitosu:release-gate:v1:"
 ENVELOPE_SCHEMA = "io.mitosu.sealed-release-authorization/v2"
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REQUEST_BYTES = 64 * 1024
+AUTHORITY_ENV = "MITOSU_RELEASE_RECIPIENT_CA_B64"
 
 
 def _canonical_json(value: dict[str, Any]) -> bytes:
@@ -75,7 +76,70 @@ def _validate_request(
     return certificate, digest
 
 
-def _validate_certificate(certificate_path: Path) -> None:
+def _require_certificate_key(certificate_path: Path, algorithm: str) -> None:
+    public_key = subprocess.run(
+        ["openssl", "x509", "-in", str(certificate_path), "-pubkey", "-noout"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=10,
+    )
+    if public_key.returncode != 0:
+        raise RuntimeError(f"certificate has no usable {algorithm} public key")
+    details = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-pubcheck", "-text_pub", "-noout"],
+        input=public_key.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=10,
+    )
+    expected = f"{algorithm} Public-Key:".encode("ascii")
+    if details.returncode != 0 or expected not in details.stdout.splitlines():
+        raise RuntimeError(f"certificate must contain an {algorithm} public key")
+
+
+def _read_recipient_authority() -> bytes:
+    encoded = os.environ.get(AUTHORITY_ENV, "")
+    if not encoded or len(encoded) > 24_576:
+        raise RuntimeError("a pinned recipient authority certificate is required")
+    try:
+        certificate = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise RuntimeError("recipient authority must be strict base64") from error
+    begin = b"-----BEGIN CERTIFICATE-----"
+    end = b"-----END CERTIFICATE-----"
+    pem = certificate.strip()
+    if (
+        len(certificate) > 16_384
+        or not pem.startswith(begin)
+        or not pem.endswith(end)
+        or pem.count(begin) != 1
+        or pem.count(end) != 1
+    ):
+        raise RuntimeError("recipient authority must be a single PEM certificate")
+    return certificate
+
+
+def _validate_certificate(certificate_path: Path, authority_path: Path) -> None:
+    _require_certificate_key(certificate_path, "ML-KEM-1024")
+    _require_certificate_key(authority_path, "ML-DSA-87")
+    verified = subprocess.run(
+        [
+            "openssl", "verify", "-trusted", str(authority_path),
+            "-verify_depth", "0", "-x509_strict", "-check_ss_sig",
+            str(certificate_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=10,
+    )
+    if verified.returncode != 0:
+        raise RuntimeError("controller certificate failed verification against the pinned authority")
+
     result = subprocess.run(
         [
             "openssl",
@@ -94,26 +158,6 @@ def _validate_certificate(certificate_path: Path) -> None:
     )
     if result.returncode != 0:
         raise RuntimeError("controller certificate is invalid or expires too soon")
-    public_key = subprocess.run(
-        ["openssl", "x509", "-in", str(certificate_path), "-pubkey", "-noout"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    if public_key.returncode != 0:
-        raise RuntimeError("controller certificate has no usable public key")
-    details = subprocess.run(
-        ["openssl", "pkey", "-pubin", "-pubcheck", "-text_pub", "-noout"],
-        input=public_key.stdout,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    if details.returncode != 0 or b"ML-KEM-1024 Public-Key:" not in details.stdout.splitlines():
-        raise RuntimeError("controller certificate must contain an ML-KEM-1024 public key")
 
 
 def _fetch_token(audience: str) -> str:
@@ -223,8 +267,10 @@ def main() -> None:
     # Validate and encrypt to the exact bytes authenticated by the request.
     with tempfile.TemporaryDirectory() as directory:
         recipient = Path(directory) / "recipient.pem"
+        authority = Path(directory) / "authority.pem"
         recipient.write_bytes(certificate)
-        _validate_certificate(recipient)
+        authority.write_bytes(_read_recipient_authority())
+        _validate_certificate(recipient, authority)
         # Some providers support ML-KEM keys without CMS KEMRecipientInfo.
         _encrypt(b"CMS recipient preflight", recipient)
         token = _fetch_token(arguments.audience)
