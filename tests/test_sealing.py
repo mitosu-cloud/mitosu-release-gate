@@ -6,7 +6,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.parse
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +26,61 @@ def openssl(*arguments: str | Path, check: bool = True) -> subprocess.CompletedP
         check=check,
         timeout=30,
     )
+
+
+class TokenRequestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.audience = f"{sealer.AUDIENCE_PREFIX}release:sha256:{'a' * 64}"
+        self.host = "fixture.actions.githubusercontent.com"
+        environment = patch.dict(os.environ, {
+            "ACTIONS_ID_TOKEN_REQUEST_URL": f"https://{self.host}/oidc/token?api-version=2.0",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-request-credential",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_requests_token_from_the_validated_host_with_the_bound_audience(self) -> None:
+        claims = {"iss": sealer.ISSUER, "aud": self.audience, "exp": int(time.time()) + 60}
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        token = f"header.{payload}.signature"
+        with patch("http.client.HTTPSConnection") as connect:
+            connection = connect.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({"value": token}).encode()
+
+            self.assertEqual(sealer._fetch_token(self.audience), token)
+
+            connect.assert_called_once_with(self.host, port=443, timeout=15)
+            connection.request.assert_called_once()
+            method, target = connection.request.call_args.args
+            self.assertEqual(method, "GET")
+            url = urllib.parse.urlsplit(target)
+            self.assertEqual((url.scheme, url.netloc, url.path), ("", "", "/oidc/token"))
+            self.assertEqual(urllib.parse.parse_qs(url.query), {
+                "api-version": ["2.0"], "audience": [self.audience],
+            })
+            self.assertEqual(connection.request.call_args.kwargs["headers"]["Authorization"],
+                             "Bearer fixture-request-credential")
+            response.read.assert_called_once_with(sealer.MAX_RESPONSE_BYTES + 1)
+            connection.close.assert_called_once_with()
+
+    def test_does_not_follow_redirects_or_read_their_response_bodies(self) -> None:
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status), patch("http.client.HTTPSConnection") as connect:
+                connection = connect.return_value
+                response = connection.getresponse.return_value.__enter__.return_value
+                response.status = status
+                response.getheader.return_value = "https://redirect.invalid/"
+
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    sealer._fetch_token(self.audience)
+
+                connect.assert_called_once_with(self.host, port=443, timeout=15)
+                connection.request.assert_called_once()
+                response.getheader.assert_not_called()
+                response.read.assert_not_called()
+                connection.close.assert_called_once_with()
 
 
 class SealingTests(unittest.TestCase):

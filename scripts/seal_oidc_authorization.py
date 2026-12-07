@@ -5,14 +5,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import closing
 import hashlib
+import http.client
 import json
 import os
 import subprocess
 import tempfile
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -182,17 +183,19 @@ def _fetch_token(audience: str) -> str:
         raise RuntimeError("GitHub OIDC request URL is outside the trusted endpoint")
     query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     query.append(("audience", audience))
-    url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), "")
+    target = urllib.parse.urlunsplit(
+        ("", "", parsed.path or "/", urllib.parse.urlencode(query), "")
     )
-    request = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
-        method="GET",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=15) as response:
-        payload = response.read(MAX_RESPONSE_BYTES + 1)
+    with closing(http.client.HTTPSConnection(hostname, port=443, timeout=15)) as connection:
+        connection.request(
+            "GET",
+            target,
+            headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
+        )
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"GitHub OIDC endpoint returned HTTP {response.status}")
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
     if len(payload) > MAX_RESPONSE_BYTES:
         raise RuntimeError("GitHub OIDC response exceeded the size limit")
     try:
