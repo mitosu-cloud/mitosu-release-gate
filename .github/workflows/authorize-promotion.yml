@@ -8,8 +8,8 @@ on:
         description: Canonical SemVer without a leading v
         required: true
         type: string
-      manifest_sha256:
-        description: Lowercase SHA-256 of the signed release manifest
+      manifest_sha512:
+        description: Lowercase SHA-512 of the signed release manifest
         required: true
         type: string
       e2e_run_ids:
@@ -51,7 +51,7 @@ jobs:
         id: request
         env:
           MITOSU_VERSION: ${{ inputs.version }}
-          MITOSU_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          MITOSU_MANIFEST_SHA512: ${{ inputs.manifest_sha512 }}
           MITOSU_E2E_RUN_IDS: ${{ inputs.e2e_run_ids }}
           MITOSU_CONTROLLER_REQUEST_ID: ${{ inputs.controller_request_id }}
           MITOSU_CONTROLLER_CERTIFICATE_B64: ${{ inputs.controller_certificate_b64 }}
@@ -63,7 +63,7 @@ jobs:
           done
           python3 -m release_gate.request promotion \
             --version "$MITOSU_VERSION" \
-            --manifest-sha256 "$MITOSU_MANIFEST_SHA256" \
+            --manifest-sha512 "$MITOSU_MANIFEST_SHA512" \
             "${run_arguments[@]}" \
             --controller-request-id "$MITOSU_CONTROLLER_REQUEST_ID" \
             --controller-certificate-b64 "$MITOSU_CONTROLLER_CERTIFICATE_B64" \

@@ -41,7 +41,7 @@ class ReviewTests(unittest.TestCase):
         if kind == "release":
             approved = request.build_release_request(**common, source_sha="b" * 40, build_run_id="456")
         else:
-            approved = request.build_promotion_request(**common, manifest_sha256="c" * 64, e2e_run_ids=["456"])
+            approved = request.build_promotion_request(**common, manifest_sha512="c" * 128, e2e_run_ids=["456"])
         accepted = request.canonical_json(approved)
         identity = VerifiedOidc(
             kind, hashlib.sha256(accepted).hexdigest(), request_id, "fixture", 123, 1, int(time.time()) + 60,

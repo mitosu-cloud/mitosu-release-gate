@@ -159,8 +159,8 @@ Each approved run is a successful first dispatch on `main`. The
 reviewed test workflow publishes `clean-install-<target>` artifacts,
 each containing one `receipt.json`. Download the ZIPs into the private
 download directory as `<artifact-id>.zip`. A receipt has
-`schema` set to `io.mitosu.clean-install-evidence/v1`, plus `run_id`,
-`target`, `version`, `release_url`, `manifest_sha256`, `bootstrap_sha512`,
+`schema` set to `io.mitosu.clean-install-evidence/v2`, plus `run_id`,
+`target`, `version`, `release_url`, `manifest_sha512`, `bootstrap_sha512`,
 and `checks`. The checks record successful clean installation, scope
 identity, initial coordinator heartbeat, and coordinator heartbeat
 after reboot as `clean_install`, `scope_identity`, `initial_heartbeat`,

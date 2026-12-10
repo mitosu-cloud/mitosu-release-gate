@@ -17,12 +17,12 @@ from zipfile import ZipFile
 
 from .build_evidence import APPLE_TARGETS, LINUX_TARGETS, MAIN, EvidenceError, _archive_hashes, archive_record
 from .oidc import SHA40, _json_object
-from .request import _sha256, _version, canonical_json
+from .request import _sha512, _version, canonical_json
 from .review import _get, _id, _object
 
 
-RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v1"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v1"
+RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v2"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v2"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot"}
 RECEIPT_PREFIX = "clean-install-"
 TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
@@ -64,7 +64,7 @@ class PublishedRelease:
     approved_public_key: Path
     proof_verifier: Path
 
-    def stage(self, snapshot, version, expected_sha256):
+    def stage(self, snapshot, version, expected_sha512):
         originals = (self.manifest, self.bootstrap, self.bundle_proof, self.approved_public_key)
         files = {}
         for (name, limit), original in zip(RELEASE_FILES.items(), originals, strict=True):
@@ -72,9 +72,10 @@ class PublishedRelease:
             (snapshot / name).write_bytes(data)
             (snapshot / name).chmod(0o400)
             files[name] = hashlib.sha512(data).hexdigest()
-        manifest = (snapshot / "manifest.tsv").read_bytes()
-        versions = [line for line in manifest.splitlines() if line.startswith(b"version\t")]
-        if hashlib.sha256(manifest).hexdigest() != expected_sha256 or versions != [f"version\t{version}".encode()]:
+        rows = (snapshot / "manifest.tsv").read_bytes().splitlines()
+        versions = [line for line in rows if line.startswith(b"version\t")]
+        if (rows[:1] != [b"MITOSU_INSTALL_RELEASE_V2"]
+                or files["manifest.tsv"] != expected_sha512 or versions != [f"version\t{version}".encode()]):
             raise EvidenceError("The signed release manifest differs from the approved version or digest")
         result = subprocess.run(
             [sys.executable, "-B", self.proof_verifier, "--public-key", snapshot / "bundle-public.der",
@@ -169,13 +170,13 @@ class PromotionEvidenceVerifier:
             raise EvidenceError("Independently pinned private test repository and workflow are required")
         approved = _json_object(facts)
         ids = approved.get("e2e_run_ids")
-        if (set(approved) != {"version", "manifest_sha256", "e2e_run_ids"} or canonical_json(approved) != facts
-                or not isinstance(approved["version"], str) or not isinstance(approved["manifest_sha256"], str)
+        if (set(approved) != {"version", "manifest_sha512", "e2e_run_ids"} or canonical_json(approved) != facts
+                or not isinstance(approved["version"], str) or not isinstance(approved["manifest_sha512"], str)
                 or not isinstance(ids, list) or not 1 <= len(ids) <= 16
                 or any(type(run_id) is not int or run_id <= 0 for run_id in ids) or len(set(ids)) != len(ids)):
             raise EvidenceError("Invalid registered promotion facts")
         version = _version(approved["version"])
-        manifest_sha256 = _sha256(approved["manifest_sha256"], "manifest digest")
+        manifest_sha512 = _sha512(approved["manifest_sha512"], "manifest digest")
         base = f"/repos/{self.repository}"
         repository = _get(base, self.read_token)
         if (repository.get("full_name") != self.repository or repository.get("private") is not True
@@ -184,7 +185,7 @@ class PromotionEvidenceVerifier:
 
         self.snapshot.mkdir(mode=0o700)
         try:
-            release = self.release.stage(self.snapshot, version, manifest_sha256)
+            release = self.release.stage(self.snapshot, version, manifest_sha512)
             receipt_records = []
             targets = set()
             for run_id in ids:
@@ -196,7 +197,7 @@ class PromotionEvidenceVerifier:
                     expected = {
                         "schema": RECEIPT_SCHEMA, "run_id": run_id, "target": target, "version": version,
                         "release_url": f"https://install.mitosu.io/releases/{version}",
-                        "manifest_sha256": manifest_sha256, "bootstrap_sha512": release["bootstrap"],
+                        "manifest_sha512": manifest_sha512, "bootstrap_sha512": release["bootstrap"],
                     }
                     receipt_records.append(self._stage_receipt(record, expected))
                     targets.add(target)

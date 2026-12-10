@@ -146,7 +146,7 @@ class RequestTests(unittest.TestCase):
         with self.assertRaises(RequestError):
             build_promotion_request(
                 version="0.1.0",
-                manifest_sha256="c" * 64,
+                manifest_sha512="c" * 128,
                 e2e_run_ids=["11", "11"],
                 controller_request_id=CONTROLLER_REQUEST_ID,
                 controller_certificate=CERTIFICATE,
@@ -155,7 +155,7 @@ class RequestTests(unittest.TestCase):
             )
         request = build_promotion_request(
             version="0.1.0",
-            manifest_sha256="c" * 64,
+            manifest_sha512="c" * 128,
             e2e_run_ids=["11", "12"],
             controller_request_id=CONTROLLER_REQUEST_ID,
             controller_certificate=CERTIFICATE,
@@ -163,6 +163,19 @@ class RequestTests(unittest.TestCase):
             now=NOW,
         )
         self.assertEqual(request["promotion"]["e2e_run_ids"], [11, 12])
+        self.assertEqual(request["promotion"]["manifest_sha512"], "c" * 128)
+
+    def test_promotion_rejects_sha256_manifest_digest(self) -> None:
+        with self.assertRaisesRegex(RequestError, "manifest digest must be lowercase SHA-512"):
+            build_promotion_request(
+                version="0.1.0",
+                manifest_sha512="c" * 64,
+                e2e_run_ids=["11", "12"],
+                controller_request_id=CONTROLLER_REQUEST_ID,
+                controller_certificate=CERTIFICATE,
+                environment=github_environment("promotion"),
+                now=NOW,
+            )
 
     def test_certificate_decode_is_strict(self) -> None:
         encoded = base64.b64encode(CERTIFICATE).decode("ascii")

@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as scratch:
         self.bootstrap = self.root / "bootstrap"
         self.proof = self.root / "proof"
         self.version = "1.2.3"
-        self.manifest.write_bytes(f"version\t{self.version}\n".encode())
+        self.manifest.write_bytes(f"MITOSU_INSTALL_RELEASE_V2\nversion\t{self.version}\n".encode())
         self.bootstrap.write_bytes(b"#!/bin/sh\nexit 0\n")
         manifest = hashlib.sha512(self.manifest.read_bytes())
         bootstrap = hashlib.sha512(self.bootstrap.read_bytes())
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as scratch:
                         "-in", transcript, "-out", self.proof], check=True, capture_output=True)
         self.facts = {
             "version": self.version, "e2e_run_ids": [456, 789],
-            "manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+            "manifest_sha512": hashlib.sha512(self.manifest.read_bytes()).hexdigest(),
         }
         self.bundle = evidence.PublishedRelease(self.manifest, self.bootstrap, self.proof, self.public,
                                                self.bundle_verifier)
@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory() as scratch:
             }}
             receipt = {"schema": evidence.RECEIPT_SCHEMA, "run_id": run_id, "target": platform,
                        "version": self.version, "release_url": f"https://install.mitosu.io/releases/{self.version}",
-                       "manifest_sha256": self.facts["manifest_sha256"], "bootstrap_sha512": bootstrap.hexdigest(),
+                       "manifest_sha512": self.facts["manifest_sha512"], "bootstrap_sha512": bootstrap.hexdigest(),
                        "checks": {name: True for name in evidence.REQUIRED_CHECKS}}
             self.write_receipt(entry, receipt)
             self.responses[f"{url}/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [entry]}

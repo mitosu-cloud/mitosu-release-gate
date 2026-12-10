@@ -42,6 +42,7 @@ _SEMVER = re.compile(
 )
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SHA512 = re.compile(r"^[0-9a-f]{128}$")
 _POSITIVE_INTEGER = re.compile(r"^[1-9][0-9]*$")
 _CERTIFICATE_BEGIN = b"-----BEGIN CERTIFICATE-----\n"
 _CERTIFICATE_END = b"-----END CERTIFICATE-----\n"
@@ -108,9 +109,9 @@ def _sha(value: str, label: str) -> str:
     return value
 
 
-def _sha256(value: str, label: str) -> str:
-    if not _SHA256.fullmatch(value):
-        raise RequestError(f"{label} must be lowercase SHA-256 hex")
+def _sha512(value: str, label: str) -> str:
+    if not _SHA512.fullmatch(value):
+        raise RequestError(f"{label} must be lowercase SHA-512 hex")
     return value
 
 
@@ -253,7 +254,7 @@ def build_release_request(
 def build_promotion_request(
     *,
     version: str,
-    manifest_sha256: str,
+    manifest_sha512: str,
     e2e_run_ids: Sequence[str],
     controller_request_id: str,
     controller_certificate: bytes,
@@ -277,7 +278,7 @@ def build_promotion_request(
     )
     request["promotion"] = {
         "e2e_run_ids": parsed_run_ids,
-        "manifest_sha256": _sha256(manifest_sha256, "manifest digest"),
+        "manifest_sha512": _sha512(manifest_sha512, "manifest digest"),
         "version": _version(version),
     }
     return request
@@ -334,7 +335,7 @@ def main() -> None:
 
     promotion = subparsers.add_parser("promotion")
     promotion.add_argument("--version", required=True)
-    promotion.add_argument("--manifest-sha256", required=True)
+    promotion.add_argument("--manifest-sha512", required=True)
     promotion.add_argument("--e2e-run-id", action="append", required=True)
     promotion.add_argument("--controller-request-id", required=True)
     promotion.add_argument("--controller-certificate-b64", required=True)
@@ -356,7 +357,7 @@ def main() -> None:
     else:
         request = build_promotion_request(
             version=arguments.version,
-            manifest_sha256=arguments.manifest_sha256,
+            manifest_sha512=arguments.manifest_sha512,
             e2e_run_ids=arguments.e2e_run_id,
             controller_request_id=arguments.controller_request_id,
             controller_certificate=certificate,
