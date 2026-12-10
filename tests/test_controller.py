@@ -1,0 +1,179 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+from threading import Barrier
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from release_gate import controller, oidc, request, review
+from scripts import seal_oidc_authorization as sealer
+import test_oidc
+import test_review
+import test_sealing
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def pending(self, kind="release", certificate=b"fixture"):
+        identity, raw_request, token, responses = test_review.ReviewTests().fixtures(kind)
+        public = json.loads(raw_request)
+        public["controller"]["certificate_sha256"] = hashlib.sha256(certificate).hexdigest()
+        request_bytes = request.canonical_json(public)
+        identity = replace(identity, request_sha256=hashlib.sha256(request_bytes).hexdigest())
+        facts = request.canonical_json(public[kind])
+        operation = controller.PendingOperation(
+            identity.request_id, kind, identity.run_id, public["gate"]["workflow_sha"], certificate, facts,
+        )
+        database = self.root / f"{kind}.sqlite"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            controller.initialize_controller(connection)
+            controller.register_pending(connection, operation)
+        inputs = {
+            "request_id": operation.request_id, "request_bytes": request_bytes, "ciphertext": b"sealed",
+            "recipient_certificate": certificate, "recipient_key": self.root / "private.pem",
+            "gate_read_token": token,
+        }
+        return database, operation, identity, inputs, responses
+
+    def consume(self, database, inputs, verifier):
+        with closing(sqlite3.connect(database, timeout=5)) as connection:
+            return controller.authorize_pending(connection, verify_private_evidence=verifier, **inputs)
+
+    def state(self, database):
+        with closing(sqlite3.connect(database)) as connection:
+            evidence = connection.execute("SELECT evidence_sha512 FROM pending_release_operations").fetchone()[0]
+            receipts = connection.execute("SELECT count(*) FROM consumed_release_approvals").fetchone()[0]
+            return evidence, receipts
+
+    def mock_crypto(self, identity):
+        for name, value in (
+            ("unseal_for_pending_request", None),
+            ("verify_oidc", identity),
+            ("verify_live_review", review.ReviewedApproval(identity, 1, 2)),
+        ):
+            mock = patch.object(controller, name, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_both_operations_commit_after_real_crypto_and_review_validation(self):
+        signer = test_oidc.VerificationTests()
+        signer.setUpClass()
+        self.addCleanup(signer.doClassCleanups)
+        keys = test_sealing.SealingTests()
+        keys.setUp()
+        self.addCleanup(keys.doCleanups)
+        for kind in ("release", "promotion"):
+            with self.subTest(kind=kind):
+                certificate, key = keys.recipient("ML-KEM-1024")
+                database, operation, identity, inputs, responses = self.pending(kind, certificate.read_bytes())
+                digest = hashlib.sha256(inputs["request_bytes"]).hexdigest()
+                _, claims = signer.fixtures(kind)
+                claims.update({
+                    "aud": request.request_audience(kind, digest),
+                    "exp": int(time.time()) + 90, "iat": int(time.time()), "nbf": int(time.time()),
+                    "jti": identity.jti, "run_id": str(operation.gate_run_id), "run_attempt": "1",
+                })
+                ciphertext = sealer._encrypt(request.canonical_json({
+                    "oidc_token": signer.sign(claims), "request_sha256": digest, "schema": sealer.ENVELOPE_SCHEMA,
+                }), certificate)
+                inputs.update(ciphertext=ciphertext, recipient_key=key)
+                verify = Mock(return_value=b"private evidence")
+                with patch.object(oidc, "_fetch_jwks", return_value=[signer.jwk]), \
+                        patch.object(review, "_get", side_effect=lambda path, *_: responses[path]):
+                    committed = self.consume(database, inputs, verify)
+                    with self.assertRaisesRegex(controller.ControllerError, "already authorized"):
+                        self.consume(database, inputs, verify)
+                verify.assert_called_once_with(kind, operation.facts)
+                self.assertEqual(committed.review.identity.request_id, operation.request_id)
+                self.assertEqual(committed.review.identity.request_sha256, digest)
+                self.assertEqual(self.state(database), (hashlib.sha512(b"private evidence").hexdigest(), 1))
+
+    def test_rejects_mismatched_inputs_before_unsealing(self):
+        database, _, _, inputs, _ = self.pending()
+        raw = json.loads(inputs["request_bytes"])
+        wrong_version = raw | {"release": raw["release"] | {"version": "2.0.0"}}
+        second_attempt = raw | {"gate": raw["gate"] | {"run_attempt": 2}}
+        wrong_run = raw | {"gate": raw["gate"] | {"run_id": 321}}
+        with patch.object(controller, "unseal_for_pending_request") as unseal:
+            for changed in (wrong_version, second_attempt, wrong_run):
+                with self.assertRaisesRegex(controller.ControllerError, "differs from the private dispatch"):
+                    self.consume(database, inputs | {"request_bytes": request.canonical_json(changed)}, Mock())
+            with self.assertRaisesRegex(controller.ControllerError, "differs from the registered certificate"):
+                self.consume(database, inputs | {"recipient_certificate": b"other"}, Mock())
+            unseal.assert_not_called()
+        self.assertEqual(self.state(database), (None, 0))
+
+    def test_failed_private_evidence_leaves_the_operation_pending(self):
+        database, operation, identity, inputs, _ = self.pending("promotion")
+        self.mock_crypto(identity)
+        verify = Mock(side_effect=ValueError("Private evidence changed"))
+        with self.assertRaisesRegex(ValueError, "Private evidence changed"):
+            self.consume(database, inputs, verify)
+        verify.assert_called_once_with("promotion", operation.facts)
+        with self.assertRaisesRegex(controller.ControllerError, "did not return"):
+            self.consume(database, inputs, Mock(return_value=b""))
+        self.assertEqual(self.state(database), (None, 0))
+
+    def test_rechecks_private_operation_inside_the_write_transaction(self):
+        database, operation, identity, inputs, _ = self.pending()
+        self.mock_crypto(identity)
+
+        def verify(kind, facts):
+            with closing(sqlite3.connect(database)) as other, other:
+                other.execute("UPDATE pending_release_operations SET facts = ? WHERE request_id = ?",
+                              (b"new private state", operation.request_id))
+            return b"evidence for original state"
+
+        with self.assertRaisesRegex(controller.ControllerError, "changed during verification"):
+            self.consume(database, inputs, verify)
+        self.assertEqual(self.state(database), (None, 0))
+
+    def test_failed_state_update_rolls_back_the_replay_receipt(self):
+        database, _, identity, inputs, _ = self.pending()
+        self.mock_crypto(identity)
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("""
+                CREATE TRIGGER refuse_update BEFORE UPDATE ON pending_release_operations
+                BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END
+            """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "fixture refusal"):
+            self.consume(database, inputs, Mock(return_value=b"accepted evidence"))
+        self.assertEqual(self.state(database), (None, 0))
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("DROP TRIGGER refuse_update")
+        self.consume(database, inputs, Mock(return_value=b"accepted evidence"))
+        self.assertEqual(self.state(database)[1], 1)
+
+    def test_concurrent_workers_commit_at_most_one_authorization(self):
+        database, _, identity, inputs, _ = self.pending()
+        self.mock_crypto(identity)
+        barrier = Barrier(2)
+
+        def verify(kind, facts):
+            barrier.wait(timeout=5)
+            return b"accepted evidence"
+
+        def attempt():
+            try:
+                self.consume(database, inputs, verify)
+                return True
+            except controller.ControllerError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertEqual(sorted(workers.map(lambda _: attempt(), range(2))), [False, True])
+        self.assertEqual(self.state(database)[1], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

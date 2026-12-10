@@ -70,32 +70,58 @@ Set `MITOSU_RELEASE_RECIPIENT_CA_B64` on each protected approval environment to 
 
 Use a supported OpenSSL release with ML-KEM-1024 and CMS KEMRecipientInfo support on the approval and CI runners and on the private controller. Before requesting a token, the workflow encrypts a public test message and checks its DER profile. It checks the actual envelope again before uploading. The interoperability tests exercise the executable named `openssl` on `PATH`. Generate a new ML-KEM-1024 key for each pending operation on the controller. Issue its X.509 recipient certificate using a separate signing key. The request binds the exact PEM certificate to the controller UUID and the OIDC audience.
 
-Use `release_gate.envelope.unseal_for_pending_request` after the private controller has checked the request facts and run against its pending operation. Pass those exact accepted request bytes, the pending operation ID and kind, and the certificate and key selected from private state. The receiver bounds the DER input and requires one ML-KEM-1024 recipient, HKDF-SHA256, AES-256 key wrap, and AES-256-GCM with a 16-byte tag. OpenSSL authenticates the envelope in memory and matches the selected certificate. The receiver then checks the canonical plaintext and its request digest.
+Initialize the private SQLite database with
+`release_gate.controller.initialize_controller`. Use `register_pending`
+inside a transaction to record the independently selected workflow
+revision, canonical operation facts, dispatched run ID and the one-time
+recipient certificate. Commit that record before retrieving the approval.
+The facts are the canonical JSON bytes of the operation object, such as
+the source revision, build run and version for a release. The private
+controller obtains them from its own dispatch record.
 
-Pass the result and exact accepted request bytes to
-`release_gate.oidc.verify_oidc` with the independently approved workflow
-commit for that operation. The verifier fetches GitHub signing keys over
+Call `authorize_pending` with a connection outside a transaction and the
+request ID, certificate and private key selected from private state. Supply
+the retrieved request and envelope as data and use a read-only GitHub REST
+credential scoped to Actions, Administration and Metadata on the gate
+repository. The controller matches the registered facts, rejects reruns,
+unseals CMS and verifies OIDC and the live review. Its required private
+evidence callback receives the authenticated operation kind and registered
+canonical facts after review. The callback validates an exact private
+snapshot of the current build or promotion evidence and returns its
+accepted bytes.
+
+The controller rechecks the registered operation in a SQLite write
+transaction. It commits the SHA-512 evidence digest and single-use replay
+receipt together before returning the reviewed authorization. The signing
+or promotion step must use the exact snapshot covered by the digest.
+If the controller stops after committing the authorization, the private
+database retains the receipt and the evidence digest for reconciliation.
+A refusal before commit leaves the operation pending.
+
+The receiver bounds the DER input and requires one ML-KEM-1024 recipient,
+HKDF-SHA256, AES-256 key wrap, and AES-256-GCM with a 16-byte tag. OpenSSL
+authenticates the envelope in memory and matches the selected certificate.
+The receiver then checks the canonical plaintext and its request digest.
+
+`release_gate.oidc.verify_oidc` checks the exact accepted request bytes
+against the independently approved workflow commit for that operation.
+The verifier fetches GitHub signing keys over
 HTTPS and verifies the RS256 signature, immutable owner and repository
 IDs in the environment subject, workflow and run identity, audience and
 freshness. The returned identity contains only the bound request digest,
 operation, expiration and replay identifiers.
 
-Pass that identity and the same accepted request bytes to
-`release_gate.review.verify_live_review`. Supply a separate GitHub REST
-credential scoped to read Actions, Administration and Metadata on the gate
-repository. The verifier checks the current branch and environment protections
+`release_gate.review.verify_live_review` checks the verified identity
+and the same accepted request bytes. It verifies the current branch and environment protections
 and requires a recorded approval from the pinned reviewer for the exact
 environment and successful dispatch. GitHub exposes review history at run scope.
 Use the first run attempt only. Retry with a fresh dispatch and pending UUID.
 The `verify_protections` preflight can check either environment before dispatch.
 
-Verify private release evidence against the reviewed identity. Use
-`release_gate.ledger.initialize_ledger` in private controller storage and pass
-the reviewed approval to `consume_oidc` inside the transaction that advances
-the pending operation. Commit it before starting signing or promotion. The
-ledger records the reviewer's ID and environment ID and rejects reuse of the
-token ID, pending UUID or run attempt. Qualify both operations on the private
-controller before enabling the workflows.
+The ledger records the reviewer's ID and environment ID and rejects reuse of
+the token ID, pending UUID or run attempt. Qualify both operations with the
+private evidence verifier and signing or promotion process before enabling
+the workflows.
 [GitHub OIDC claims](https://docs.github.com/en/actions/reference/security/oidc) · [GitHub review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run) · [ML-KEM in CMS](https://www.rfc-editor.org/rfc/rfc9936.html)
 
 ## Local checks

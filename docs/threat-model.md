@@ -55,10 +55,12 @@ single-use authorization names the exact private inputs and evidence it sees.
    approval for the exact environment name and ID. GitHub's history is scoped
    to the run, so the controller verifies it is still the completed first
    attempt before and after reading the history.
-6. The controller revalidates private source, build, artifact, tag and (for
-   promotion) E2E evidence. In one transaction it consumes the JWT `jti`,
-   controller UUID and GitHub run identity with the reviewer's ID and
-   environment ID, then commits the pending state transition before acting.
+6. The private evidence verifier revalidates the source, build, artifact,
+   tag and promotion E2E evidence against the registered operation facts.
+   In one transaction the controller rechecks those facts and consumes
+   the JWT `jti`, controller UUID and GitHub run identity. It records the
+   reviewer's ID, environment ID and SHA-512 of the accepted evidence
+   before allowing the private operation to proceed.
 
 The release and promotion authorizations are deliberately different workflows,
 environments, subjects, audiences, request kinds, and ledger events. A release
