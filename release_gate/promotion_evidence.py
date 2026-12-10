@@ -1,0 +1,319 @@
+"""Bind stable promotion to the signed release and clean-machine test runs."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+from zipfile import ZipFile
+
+from .build_evidence import APPLE_TARGETS, LINUX_TARGETS, MAIN, EvidenceError, _archive_hashes, archive_record
+from .oidc import SHA40, _json_object
+from .request import _sha256, _version, canonical_json
+from .review import _get, _id, _object
+
+
+RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v1"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v1"
+REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot"}
+RECEIPT_PREFIX = "clean-install-"
+TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
+MAX_RECEIPT_BYTES = 8192
+MAX_REVIEW_BYTES = 64 * 1024
+DER_KEY_BYTES = 2614
+SIGNATURE_BYTES = 4627
+RELEASE_FILES = {
+    "manifest.tsv": 128 * 1024, "bootstrap": 256 * 1024,
+    "bundle.ml-dsa-87.sig": SIGNATURE_BYTES, "bundle-public.der": DER_KEY_BYTES,
+}
+
+_ISSUANCE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS issued_stable_promotions (
+    request_id TEXT PRIMARY KEY,
+    previous_generation INTEGER NOT NULL,
+    previous_bootstrap_sha512 TEXT,
+    approval BLOB NOT NULL
+) WITHOUT ROWID
+"""
+
+
+def _read_file(path, limit):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise EvidenceError("The evidence input is not a regular file")
+        data = source.read(limit + 1)
+    if not 1 <= len(data) <= limit:
+        raise EvidenceError("The evidence input has an invalid length")
+    return data
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedRelease:
+    manifest: Path
+    bootstrap: Path
+    bundle_proof: Path
+    approved_public_key: Path
+    proof_verifier: Path
+
+    def stage(self, snapshot, version, expected_sha256):
+        originals = (self.manifest, self.bootstrap, self.bundle_proof, self.approved_public_key)
+        files = {}
+        for (name, limit), original in zip(RELEASE_FILES.items(), originals, strict=True):
+            data = _read_file(original, limit)
+            (snapshot / name).write_bytes(data)
+            (snapshot / name).chmod(0o400)
+            files[name] = hashlib.sha512(data).hexdigest()
+        manifest = (snapshot / "manifest.tsv").read_bytes()
+        versions = [line for line in manifest.splitlines() if line.startswith(b"version\t")]
+        if hashlib.sha256(manifest).hexdigest() != expected_sha256 or versions != [f"version\t{version}".encode()]:
+            raise EvidenceError("The signed release manifest differs from the approved version or digest")
+        result = subprocess.run(
+            [sys.executable, "-B", self.proof_verifier, "--public-key", snapshot / "bundle-public.der",
+             "--manifest", snapshot / "manifest.tsv", "--bootstrap", snapshot / "bootstrap",
+             "--signature", snapshot / "bundle.ml-dsa-87.sig"],
+            capture_output=True, timeout=20, check=False,
+        )
+        if result.returncode:
+            raise EvidenceError("The ML-DSA-87 release proof did not verify")
+        return files
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionEvidenceVerifier:
+    """Check exact receipts from the independently reviewed clean-machine workflow."""
+
+    read_token: str = field(repr=False)
+    repository: str
+    repository_id: int
+    workflow_id: int
+    workflow_path: str
+    workflow_sha: str
+    release: PublishedRelease
+    downloads: Path
+    snapshot: Path
+
+    def _verify_run(self, run_url, run_id):
+        run = _get(run_url, self.read_token)
+        if (not _id(run.get("id"), run_id) or not _id(run.get("workflow_id"), self.workflow_id)
+                or not _id(run.get("run_attempt"), 1) or run.get("event") != "workflow_dispatch"
+                or run.get("path") not in (self.workflow_path, f"{self.workflow_path}@{MAIN}")
+                or run.get("status") != "completed" or run.get("conclusion") != "success"
+                or run.get("head_branch") != MAIN or run.get("head_sha") != self.workflow_sha
+                or any(not _id(_object(run.get(key)).get("id"), self.repository_id)
+                       for key in ("repository", "head_repository"))):
+            raise EvidenceError("A promotion run lacks a successful first dispatch of the pinned clean-machine workflow")
+
+    def _catalog(self, url, run_id):
+        result = _get(url, self.read_token)
+        entries = result.get("artifacts")
+        if not isinstance(entries, list) or len(entries) > 100 or not _id(result.get("total_count"), len(entries)):
+            raise EvidenceError("GitHub returned an incomplete promotion artifact catalog")
+        receipts = {}
+        for entry in entries:
+            entry = _object(entry)
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.startswith(RECEIPT_PREFIX):
+                continue
+            target = name.removeprefix(RECEIPT_PREFIX)
+            if target not in TARGETS or target in receipts:
+                raise EvidenceError("Unexpected or duplicate clean-machine target")
+            receipts[target] = archive_record(entry, self.repository_id, run_id, self.workflow_sha)
+        if not receipts:
+            raise EvidenceError("An approved run has no clean-machine receipts")
+        return receipts
+
+    def _stage_receipt(self, record, expected):
+        artifact_id, size, digest = record
+        if size > MAX_REVIEW_BYTES:
+            raise EvidenceError("The clean-machine archive exceeds the receipt size limit")
+        filename = f"{artifact_id}.zip"
+        target = self.snapshot / filename
+        with target.open("xb") as output:
+            sha256, sha512 = _archive_hashes(self.downloads / filename, size, output)
+        if sha256 != digest:
+            raise EvidenceError("The clean-machine archive differs from the GitHub artifact digest")
+        target.chmod(0o400)
+        with ZipFile(target) as archive:
+            entries = archive.infolist()
+            if (len(entries) != 1 or entries[0].filename != "receipt.json"
+                    or not 1 <= entries[0].file_size <= MAX_RECEIPT_BYTES
+                    or stat.S_IFMT(entries[0].external_attr >> 16) not in (0, stat.S_IFREG)):
+                raise EvidenceError("Expected one regular clean-machine receipt")
+            receipt = _json_object(archive.read(entries[0]))
+        checks = _object(receipt.get("checks"))
+        if (set(receipt) != {*expected, "checks"} or any(receipt.get(key) != value for key, value in expected.items())
+                or type(receipt["run_id"]) is not int or checks.keys() != REQUIRED_CHECKS
+                or any(value is not True for value in checks.values())):
+            raise EvidenceError("A clean-machine receipt does not prove the approved release and all required checks")
+        return {"artifact_id": artifact_id, "sha256": sha256, "sha512": sha512, "target": expected["target"],
+                "run_id": expected["run_id"]}
+
+    def __call__(self, kind: str, facts: bytes) -> bytes:
+        if kind != "promotion":
+            raise EvidenceError("Clean-machine evidence authorizes stable promotion only")
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", self.repository)
+                or self.repository.split("/")[-1] in (".", "..")
+                or type(self.repository_id) is not int or self.repository_id <= 0
+                or type(self.workflow_id) is not int or self.workflow_id <= 0
+                or not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_-]+\.ya?ml", self.workflow_path)
+                or not SHA40.fullmatch(self.workflow_sha)):
+            raise EvidenceError("Independently pinned private test repository and workflow are required")
+        approved = _json_object(facts)
+        ids = approved.get("e2e_run_ids")
+        if (set(approved) != {"version", "manifest_sha256", "e2e_run_ids"} or canonical_json(approved) != facts
+                or not isinstance(approved["version"], str) or not isinstance(approved["manifest_sha256"], str)
+                or not isinstance(ids, list) or not 1 <= len(ids) <= 16
+                or any(type(run_id) is not int or run_id <= 0 for run_id in ids) or len(set(ids)) != len(ids)):
+            raise EvidenceError("Invalid registered promotion facts")
+        version = _version(approved["version"])
+        manifest_sha256 = _sha256(approved["manifest_sha256"], "manifest digest")
+        base = f"/repos/{self.repository}"
+        repository = _get(base, self.read_token)
+        if (repository.get("full_name") != self.repository or repository.get("private") is not True
+                or not _id(repository.get("id"), self.repository_id)):
+            raise EvidenceError("GitHub returned a different private test repository")
+
+        self.snapshot.mkdir(mode=0o700)
+        try:
+            release = self.release.stage(self.snapshot, version, manifest_sha256)
+            receipt_records = []
+            targets = set()
+            for run_id in ids:
+                url = f"{base}/actions/runs/{run_id}"
+                self._verify_run(url, run_id)
+                artifacts_url = f"{url}/artifacts?per_page=100"
+                catalog = self._catalog(artifacts_url, run_id)
+                for target, record in sorted(catalog.items()):
+                    expected = {
+                        "schema": RECEIPT_SCHEMA, "run_id": run_id, "target": target, "version": version,
+                        "release_url": f"https://install.mitosu.io/releases/{version}",
+                        "manifest_sha256": manifest_sha256, "bootstrap_sha512": release["bootstrap"],
+                    }
+                    receipt_records.append(self._stage_receipt(record, expected))
+                    targets.add(target)
+                self._verify_run(url, run_id)
+                if self._catalog(artifacts_url, run_id) != catalog:
+                    raise EvidenceError("A clean-machine artifact catalog changed during verification")
+            if not targets.intersection(APPLE_TARGETS) or not targets.intersection(LINUX_TARGETS):
+                raise EvidenceError("Promotion requires verified clean-machine receipts for macOS and Linux")
+            receipt = canonical_json({
+                "schema": EVIDENCE_SCHEMA, "promotion": approved, "release_sha512": release,
+                "repository": self.repository, "repository_id": self.repository_id, "workflow_id": self.workflow_id,
+                "workflow_sha": self.workflow_sha, "receipts": receipt_records,
+            })
+            output = self.snapshot / "evidence.json"
+            output.write_bytes(receipt)
+            output.chmod(0o400)
+            return receipt
+        except BaseException:
+            shutil.rmtree(self.snapshot)
+            raise
+
+
+def _committed_evidence(snapshot, committed_sha512):
+    evidence = _read_file(snapshot / "evidence.json", MAX_REVIEW_BYTES)
+    if hashlib.sha512(evidence).hexdigest() != committed_sha512:
+        raise EvidenceError("The promotion evidence differs from the committed approval")
+    receipt = _json_object(evidence)
+    if receipt.get("schema") != EVIDENCE_SCHEMA:
+        raise EvidenceError("The committed evidence is not a promotion receipt")
+    for name, limit in RELEASE_FILES.items():
+        if hashlib.sha512(_read_file(snapshot / name, limit)).hexdigest() != receipt["release_sha512"].get(name):
+            raise EvidenceError("The staged release differs from the committed promotion")
+    return receipt
+
+
+def recheck_promotion(snapshot: Path, committed_sha512: str) -> tuple[str, Path, Path]:
+    """Return the exact version, manifest and bootstrap covered by the approval."""
+    receipt = _committed_evidence(snapshot, committed_sha512)
+    return receipt["promotion"]["version"], snapshot / "manifest.tsv", snapshot / "bootstrap"
+
+
+def issue_committed_promotion(
+    connection: sqlite3.Connection,
+    *,
+    request_id: str,
+    snapshot: Path,
+    previous_generation: int,
+    previous_bootstrap_sha512: str | None,
+    signer: Path,
+    public_key: Path,
+    private_key: Path,
+) -> bytes:
+    """Issue the origin proof once for the approved release and predecessor."""
+    if connection.in_transaction:
+        raise EvidenceError("Promotion issuance requires an independent database transaction")
+    if (type(previous_generation) is not int or not 0 <= previous_generation < 2**63 - 1
+            or (previous_generation and previous_bootstrap_sha512 is None)
+            or (previous_bootstrap_sha512 is not None
+                and not re.fullmatch(r"[0-9a-f]{128}", previous_bootstrap_sha512))):
+        raise EvidenceError("Invalid stable channel predecessor")
+    predecessor = previous_generation, previous_bootstrap_sha512
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        pending = connection.execute("""
+            SELECT operation.facts, operation.evidence_sha512
+            FROM pending_release_operations AS operation
+            JOIN consumed_release_approvals AS consumed ON consumed.request_id = operation.request_id
+            WHERE operation.request_id = ? AND operation.kind = 'promotion' AND consumed.kind = operation.kind
+                AND operation.evidence_sha512 IS NOT NULL
+        """, (request_id,)).fetchone()
+        if pending is None:
+            raise EvidenceError("No committed approval exists for this promotion")
+        facts, digest = pending
+        receipt = _committed_evidence(snapshot, digest)
+        if canonical_json(receipt["promotion"]) != facts:
+            raise EvidenceError("The committed evidence names a different promotion")
+
+        connection.execute(_ISSUANCE_SCHEMA)
+        issued = connection.execute("""
+            SELECT previous_generation, previous_bootstrap_sha512, approval
+            FROM issued_stable_promotions WHERE request_id = ?
+        """, (request_id,)).fetchone()
+        if issued is not None:
+            if tuple(issued[:2]) != predecessor:
+                raise EvidenceError("This approval has already been issued for a different stable predecessor")
+            result = issued[2]
+        else:
+            if hashlib.sha512(_read_file(public_key, DER_KEY_BYTES)).hexdigest() == receipt["release_sha512"]["bundle-public.der"]:
+                raise EvidenceError("Promotion and release signing require different keys")
+            command = [
+                sys.executable, "-B", signer, "sign", "--version", receipt["promotion"]["version"],
+                "--manifest", snapshot / "manifest.tsv", "--bootstrap", snapshot / "bootstrap",
+                "--public-key", public_key, "--private-key", private_key,
+                "--previous-generation", str(previous_generation),
+            ]
+            if previous_bootstrap_sha512 is not None:
+                command.extend(("--previous-bootstrap-sha512", previous_bootstrap_sha512))
+            signed = subprocess.run(command, check=False, capture_output=True, timeout=20)
+            if signed.returncode or not 1 <= len(signed.stdout) <= MAX_RECEIPT_BYTES:
+                raise EvidenceError("The stable promotion signer failed")
+            result = signed.stdout
+            approval = _json_object(result)
+            if (set(approval) != {"previous_generation", "previous_bootstrap_sha512", "signature"}
+                    or type(approval["previous_generation"]) is not int
+                    or (approval["previous_generation"], approval["previous_bootstrap_sha512"]) != predecessor
+                    or not isinstance(approval["signature"], str)
+                    or len(base64.b64decode(approval["signature"], validate=True)) != SIGNATURE_BYTES):
+                raise EvidenceError("The stable promotion signer returned invalid approval")
+            _committed_evidence(snapshot, digest)
+            connection.execute("""
+                INSERT INTO issued_stable_promotions
+                    (request_id, previous_generation, previous_bootstrap_sha512, approval)
+                VALUES (?, ?, ?, ?)
+            """, (request_id, *predecessor, result))
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    return result

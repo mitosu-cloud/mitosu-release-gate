@@ -50,20 +50,28 @@ def _archive_catalog(payload, repository_id, run_id, source):
     ids = set()
     for entry in artifacts:
         entry = _object(entry)
-        name, artifact_id = entry.get("name"), entry.get("id")
-        digest, size = entry.get("digest"), entry.get("size_in_bytes")
-        run = _object(entry.get("workflow_run"))
+        name = entry.get("name")
+        artifact_id, size, digest = archive_record(entry, repository_id, run_id, source)
         if (not isinstance(name, str) or name not in MEMBERS or name in catalog
-                or type(artifact_id) is not int or artifact_id <= 0 or artifact_id in ids
-                or type(size) is not int or size <= 0 or entry.get("expired") is not False
-                or not isinstance(digest, str) or not ARTIFACT_DIGEST.fullmatch(digest)
-                or not _id(run.get("id"), run_id) or not _id(run.get("repository_id"), repository_id)
-                or not _id(run.get("head_repository_id"), repository_id)
-                or run.get("head_branch") != MAIN or run.get("head_sha") != source):
+                or artifact_id in ids):
             raise EvidenceError("A release artifact lacks unique, current provenance for the approved build")
         ids.add(artifact_id)
-        catalog[name] = artifact_id, size, digest.removeprefix("sha256:")
+        catalog[name] = artifact_id, size, digest
     return catalog
+
+
+def archive_record(entry, repository_id, run_id, source):
+    """Read one unexpired GitHub archive's identity, length and digest."""
+    artifact_id, size, digest = entry.get("id"), entry.get("size_in_bytes"), entry.get("digest")
+    run = _object(entry.get("workflow_run"))
+    if (type(artifact_id) is not int or artifact_id <= 0 or type(size) is not int or size <= 0
+            or entry.get("expired") is not False or not isinstance(digest, str)
+            or not ARTIFACT_DIGEST.fullmatch(digest)
+            or not _id(run.get("id"), run_id) or not _id(run.get("repository_id"), repository_id)
+            or not _id(run.get("head_repository_id"), repository_id)
+            or run.get("head_branch") != MAIN or run.get("head_sha") != source):
+        raise EvidenceError("An artifact lacks current provenance for the approved run")
+    return artifact_id, size, digest.removeprefix("sha256:")
 
 
 def _archive_hashes(source, size, output=None):

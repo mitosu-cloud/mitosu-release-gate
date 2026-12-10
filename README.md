@@ -147,6 +147,34 @@ inputs. Promotion uses a separate evidence verifier for the approved release
 manifest and clean-machine end-to-end runs.
 [Actions artifact API](https://docs.github.com/en/rest/actions/artifacts#list-workflow-run-artifacts) · [GitHub artifact digests](https://docs.github.com/en/actions/tutorials/store-and-share-data#validating-artifacts)
 
+### Stable installer promotion evidence
+
+Use `release_gate.promotion_evidence.PromotionEvidenceVerifier` as the
+controller's evidence callback for promotion. Pin the private test
+repository and workflow IDs, path and reviewed commit. Supply the
+immutable release's manifest, bootstrap and detached proof alongside
+the independently approved release key and the reviewed origin tools.
+
+Each approved run is a successful first dispatch on `main`. The
+reviewed test workflow publishes `clean-install-<target>` artifacts,
+each containing one `receipt.json`. Download the ZIPs into the private
+download directory as `<artifact-id>.zip`. A receipt has
+`schema` set to `io.mitosu.clean-install-evidence/v1`, plus `run_id`,
+`target`, `version`, `release_url`, `manifest_sha256`, `bootstrap_sha512`,
+and `checks`. The checks record successful clean installation, scope
+identity, initial coordinator heartbeat, and coordinator heartbeat
+after reboot as `clean_install`, `scope_identity`, `initial_heartbeat`,
+and `heartbeat_after_reboot` booleans. The verifier requires reports
+for macOS and Linux and checks the ZIPs against GitHub's recorded digests.
+
+Call `issue_committed_promotion` after the controller commits the
+review and its evidence digest. Supply the stable predecessor from the
+origin inspector and the independent promotion key. The issuer rechecks
+the approved snapshot and stores the detached approval before returning
+it. A retry for the same predecessor returns the stored bytes. A
+different predecessor requires a fresh reviewed approval. Pass the
+resulting JSON to the origin publisher.
+
 ## Local checks
 
 Use Python 3.10 or newer and a supported OpenSSL with CMS KEM support.

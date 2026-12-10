@@ -1,0 +1,261 @@
+import base64
+from contextlib import closing, nullcontext
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from release_gate import controller, promotion_evidence as evidence, request
+from release_gate.review import ReviewedApproval
+import test_review
+
+
+class PromotionEvidenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        fixture = Path(temporary.name)
+        cls.private = fixture / "bundle.pem"
+        cls.public = fixture / "bundle.der"
+        cls.promotion_private = fixture / "promotion.pem"
+        cls.promotion_public = fixture / "promotion.der"
+        for private, public in ((cls.private, cls.public), (cls.promotion_private, cls.promotion_public)):
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ML-DSA-87", "-out", private],
+                           check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-outform", "DER", "-out", public],
+                           check=True, capture_output=True)
+        configured = os.environ.get("MITOSU_RELEASE_PROOF_VERIFIER")
+        cls.bundle_verifier = Path(configured) if configured else fixture / "verify.py"
+        if not configured:
+            cls.bundle_verifier.write_text("""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser()
+for name in ('manifest', 'bootstrap', 'signature', 'public-key'):
+    parser.add_argument('--' + name, type=Path, required=True)
+args = parser.parse_args()
+with tempfile.TemporaryDirectory() as scratch:
+    message = Path(scratch) / 'message'
+    message.write_bytes(b'mitosu-release-bundle-v2\\0' + hashlib.sha512(args.manifest.read_bytes()).digest()
+                        + hashlib.sha512(args.bootstrap.read_bytes()).digest())
+    subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER',
+                    '-inkey', args.public_key, '-in', message, '-sigfile', args.signature], check=True)
+""")
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.downloads = self.root / "downloads"
+        self.downloads.mkdir()
+        self.snapshot = self.root / "verified"
+        self.manifest = self.root / "manifest.tsv"
+        self.bootstrap = self.root / "bootstrap"
+        self.proof = self.root / "proof"
+        self.version = "1.2.3"
+        self.manifest.write_bytes(f"version\t{self.version}\n".encode())
+        self.bootstrap.write_bytes(b"#!/bin/sh\nexit 0\n")
+        manifest = hashlib.sha512(self.manifest.read_bytes())
+        bootstrap = hashlib.sha512(self.bootstrap.read_bytes())
+        message = b"mitosu-release-bundle-v2\0" + manifest.digest() + bootstrap.digest()
+        transcript = self.root / "transcript"
+        transcript.write_bytes(message)
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.private,
+                        "-in", transcript, "-out", self.proof], check=True, capture_output=True)
+        self.facts = {
+            "version": self.version, "e2e_run_ids": [456, 789],
+            "manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+        }
+        self.bundle = evidence.PublishedRelease(self.manifest, self.bootstrap, self.proof, self.public,
+                                               self.bundle_verifier)
+        self.repository, self.repo_id = "fixture/clean-installs", 41
+        self.workflow, self.workflow_id, self.revision = ".github/workflows/clean-install.yml", 42, "c" * 40
+        self.verifier = evidence.PromotionEvidenceVerifier(
+            "test-token", self.repository, self.repo_id, self.workflow_id, self.workflow, self.revision,
+            self.bundle, self.downloads, self.snapshot,
+        )
+        self.base = f"/repos/{self.repository}"
+        repository = {"id": self.repo_id, "full_name": self.repository, "private": True}
+        self.responses = {self.base: repository}
+        for index, (run_id, platform) in enumerate(zip(self.facts["e2e_run_ids"], (
+            "aarch64-apple-darwin", "x86_64-unknown-linux-musl",
+        ), strict=True), 1):
+            url = f"{self.base}/actions/runs/{run_id}"
+            self.responses[url] = {
+                "id": run_id, "workflow_id": self.workflow_id, "path": self.workflow, "run_attempt": 1,
+                "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+                "head_branch": "main", "head_sha": self.revision, "repository": repository,
+                "head_repository": repository,
+            }
+            entry = {"id": index, "name": f"clean-install-{platform}", "expired": False, "workflow_run": {
+                "id": run_id, "head_repository_id": self.repo_id, "repository_id": self.repo_id,
+                "head_branch": "main", "head_sha": self.revision,
+            }}
+            receipt = {"schema": evidence.RECEIPT_SCHEMA, "run_id": run_id, "target": platform,
+                       "version": self.version, "release_url": f"https://install.mitosu.io/releases/{self.version}",
+                       "manifest_sha256": self.facts["manifest_sha256"], "bootstrap_sha512": bootstrap.hexdigest(),
+                       "checks": {name: True for name in evidence.REQUIRED_CHECKS}}
+            self.write_receipt(entry, receipt)
+            self.responses[f"{url}/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [entry]}
+
+    def write_receipt(self, entry, receipt):
+        path = self.downloads / f"{entry['id']}.zip"
+        with ZipFile(path, "w") as archive:
+            archive.writestr("receipt.json", request.canonical_json(receipt))
+        entry["digest"] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        entry["size_in_bytes"] = path.stat().st_size
+
+    def catalog(self, run_id):
+        return self.responses[f"{self.base}/actions/runs/{run_id}/artifacts?per_page=100"]["artifacts"]
+
+    def api(self, path, token):
+        self.assertEqual(token, "test-token")
+        return self.responses[path]
+
+    def verify(self):
+        with patch.object(evidence, "_get", side_effect=self.api):
+            return self.verifier("promotion", request.canonical_json(self.facts))
+
+    def test_binds_the_verified_bundle_and_both_platforms(self):
+        receipt = self.verify()
+        result = json.loads(receipt)
+        self.assertEqual(result["promotion"], self.facts)
+        self.assertEqual({record["run_id"] for record in result["receipts"]}, {456, 789})
+        self.assertEqual((self.snapshot / "evidence.json").read_bytes(), receipt)
+        digest = hashlib.sha512(receipt).hexdigest()
+        version, manifest, bootstrap = evidence.recheck_promotion(self.snapshot, digest)
+        self.assertEqual(version, self.version)
+        self.assertEqual(manifest.read_bytes(), self.manifest.read_bytes())
+        self.assertEqual(bootstrap.read_bytes(), self.bootstrap.read_bytes())
+        bootstrap.chmod(0o600)
+        bootstrap.write_bytes(b"changed")
+        with self.assertRaisesRegex(evidence.EvidenceError, "differs from the committed promotion"):
+            evidence.recheck_promotion(self.snapshot, digest)
+
+    def test_rejects_a_failed_or_substituted_run(self):
+        url = f"{self.base}/actions/runs/789"
+        for field, value in (("run_attempt", 2), ("workflow_id", 51), ("head_sha", "d" * 40),
+                             ("conclusion", "failure"), ("event", "pull_request")):
+            with self.subTest(field=field), patch.dict(self.responses[url], {field: value}):
+                with self.assertRaisesRegex(evidence.EvidenceError, "successful first dispatch"):
+                    self.verify()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_requires_clean_machine_coverage_for_both_systems(self):
+        self.facts["e2e_run_ids"] = [456]
+        with self.assertRaisesRegex(evidence.EvidenceError, "macOS and Linux"):
+            self.verify()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_rejects_a_changed_manifest_or_bootstrap(self):
+        original = self.manifest.read_bytes()
+        self.manifest.write_bytes(original + b"changed")
+        with self.assertRaisesRegex(evidence.EvidenceError, "manifest differs"):
+            self.verify()
+        self.manifest.write_bytes(original)
+        self.bootstrap.write_bytes(b"another bootstrap")
+        with self.assertRaisesRegex(evidence.EvidenceError, "release proof did not verify"):
+            self.verify()
+
+    def test_rejects_missing_reboot_evidence_or_the_wrong_release(self):
+        entry, = self.catalog(789)
+        path = self.downloads / f"{entry['id']}.zip"
+        with ZipFile(path) as archive:
+            initial = json.loads(archive.read("receipt.json"))
+        for changed in (
+            {"checks": initial["checks"] | {"heartbeat_after_reboot": False}},
+            {"bootstrap_sha512": "d" * 128},
+            {"release_url": "https://fixture.invalid/releases/1.2.3"},
+        ):
+            with self.subTest(changed=changed):
+                self.write_receipt(entry, initial | changed)
+                with self.assertRaisesRegex(evidence.EvidenceError, "all required checks"):
+                    self.verify()
+                self.assertFalse(self.snapshot.exists())
+
+    def authorize(self, connection):
+        identity, accepted, token, _ = test_review.ReviewTests().fixtures("promotion")
+        public = json.loads(accepted)
+        public["promotion"] = self.facts
+        accepted = request.canonical_json(public)
+        identity = replace(identity, request_sha256=hashlib.sha256(accepted).hexdigest())
+        with connection:
+            controller.initialize_controller(connection)
+            controller.register_pending(connection, controller.PendingOperation(
+                identity.request_id, identity.kind, identity.run_id, public["gate"]["workflow_sha"],
+                b"fixture", request.canonical_json(self.facts),
+            ))
+        with patch.object(controller, "unseal_for_pending_request"), \
+                patch.object(controller, "verify_oidc", return_value=identity), \
+                patch.object(controller, "verify_live_review", return_value=ReviewedApproval(identity, 1, 2)), \
+                patch.object(evidence, "_get", side_effect=self.api):
+            return controller.authorize_pending(
+                connection, request_id=identity.request_id, request_bytes=accepted, ciphertext=b"sealed",
+                recipient_certificate=b"fixture", recipient_key=self.private,
+                gate_read_token=token, verify_private_evidence=self.verifier,
+            )
+
+    def test_controller_commits_after_successful_promotion_evidence(self):
+        with closing(sqlite3.connect(self.root / "controller.sqlite")) as connection:
+            committed = self.authorize(connection)
+            self.assertEqual(evidence.recheck_promotion(self.snapshot, committed.evidence_sha512)[0], self.version)
+            self.assertEqual(connection.execute("SELECT count(*) FROM consumed_release_approvals").fetchone(), (1,))
+
+    def test_issues_one_origin_proof_for_one_predecessor(self):
+        configured = os.environ.get("MITOSU_STABLE_PROMOTION_TOOL")
+        signer = Path(configured) if configured else Path("fixture-signer")
+        placeholder = request.canonical_json({
+            "previous_generation": 0, "previous_bootstrap_sha512": None,
+            "signature": base64.b64encode(b"?" * evidence.SIGNATURE_BYTES).decode(),
+        })
+        stub = nullcontext() if configured else patch.object(
+            evidence.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, placeholder, b""),
+        )
+        with closing(sqlite3.connect(self.root / "controller.sqlite")) as connection:
+            committed = self.authorize(connection)
+            inputs = {
+                "request_id": committed.review.identity.request_id, "snapshot": self.snapshot,
+                "previous_generation": 0, "previous_bootstrap_sha512": None,
+                "signer": signer, "public_key": self.promotion_public, "private_key": self.promotion_private,
+            }
+            with stub as mock_sign:
+                with self.assertRaisesRegex(evidence.EvidenceError, "No committed approval"):
+                    evidence.issue_committed_promotion(connection, **(inputs | {"request_id": "unknown"}))
+                with self.assertRaisesRegex(evidence.EvidenceError, "require different keys"):
+                    evidence.issue_committed_promotion(connection, **(inputs | {"public_key": self.public}))
+                proof = evidence.issue_committed_promotion(connection, **inputs)
+                self.assertEqual(evidence.issue_committed_promotion(connection, **inputs), proof)
+                with self.assertRaisesRegex(evidence.EvidenceError, "already been issued for a different"):
+                    evidence.issue_committed_promotion(connection, **(inputs | {
+                        "previous_generation": 1, "previous_bootstrap_sha512": "a" * 128,
+                    }))
+                if mock_sign:
+                    mock_sign.assert_called_once()
+        if configured:
+            approval = self.root / "approval.json"
+            approval.write_bytes(proof)
+            stable = self.root / "stable-bootstrap"
+            subprocess.run(
+                [sys.executable, "-B", signer, "apply", "--stable-file", stable, "--version", self.version,
+                 "--manifest", self.manifest, "--bootstrap", self.bootstrap, "--bundle-public-key", self.public,
+                 "--public-key", self.promotion_public, "--approval", approval],
+                check=True, capture_output=True,
+            )
+            self.assertEqual(stable.read_bytes(), self.bootstrap.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()
