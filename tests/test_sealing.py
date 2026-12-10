@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from release_gate import request
+from release_gate import envelope as receiver, request
 from scripts import seal_oidc_authorization as sealer
 
 
@@ -107,7 +107,8 @@ class SealingTests(unittest.TestCase):
         return authority, key
 
     def recipient(
-        self, algorithm: str, authority: Path | None = None, issuer: Path | None = None
+        self, algorithm: str, authority: Path | None = None, issuer: Path | None = None,
+        reuse_key: Path | None = None,
     ) -> tuple[Path, Path]:
         directory = Path(tempfile.mkdtemp(dir=self.directory))
         key = directory / "private.pem"
@@ -120,7 +121,9 @@ class SealingTests(unittest.TestCase):
             "authorityKeyIdentifier=keyid:always\n",
             encoding="ascii",
         )
-        if algorithm == "RSA":
+        if reuse_key is not None:
+            key = reuse_key
+        elif algorithm == "RSA":
             openssl("genpkey", "-algorithm", algorithm, "-pkeyopt", "rsa_keygen_bits:3072", "-out", key)
         else:
             openssl("genpkey", "-algorithm", algorithm, "-out", key)
@@ -167,6 +170,18 @@ class SealingTests(unittest.TestCase):
             sealer.main()
         return output
 
+    def receive(self, ciphertext: bytes, bundle: Path, key: Path, **overrides):
+        accepted = (bundle / "request.json").read_bytes()
+        binding = json.loads(accepted)
+        pending = {
+            "accepted_request": accepted,
+            "pending_request_id": binding["controller"]["request_id"],
+            "pending_kind": binding["kind"],
+            "recipient_certificate": (bundle / "controller-certificate.pem").read_bytes(),
+            "recipient_key": key,
+        }
+        return receiver.unseal_for_pending_request(ciphertext, **(pending | overrides))
+
     def test_release_and_promotion_envelopes(self) -> None:
         token = "header.disposable-payload.signature"
         certificate, key = self.recipient("ML-KEM-1024")
@@ -189,11 +204,114 @@ class SealingTests(unittest.TestCase):
                     "oidc_token": token, "request_sha256": audience.rsplit(":", 1)[1],
                     "schema": "io.mitosu.sealed-release-authorization/v2",
                 })
+                received = self.receive(ciphertext.read_bytes(), bundle, key)
+                self.assertEqual(received.token, token)
+                self.assertEqual(received.expected_audience, audience)
+                self.assertNotIn(token, repr(received))
                 self.assertNotEqual(openssl(*args, "-inkey", other_key, check=False).returncode, 0)
+                with self.assertRaisesRegex(receiver.EnvelopeError, "CMS authentication"):
+                    self.receive(ciphertext.read_bytes(), bundle, other_key)
                 damaged = bytearray(ciphertext.read_bytes())
                 damaged[-1] ^= 1
                 ciphertext.write_bytes(damaged)
                 self.assertNotEqual(openssl(*args, "-inkey", key, check=False).returncode, 0)
+                with self.assertRaisesRegex(receiver.EnvelopeError, "CMS authentication"):
+                    self.receive(bytes(damaged), bundle, key)
+
+    def test_receiver_rejects_profiles_before_decapsulation(self) -> None:
+        certificate, key = self.recipient("ML-KEM-1024")
+        extra, _ = self.recipient("ML-KEM-1024")
+        smaller, _ = self.recipient("ML-KEM-768")
+        bundle, _ = self.bundle("release", certificate)
+        sample = self.directory / "public-input.txt"
+        sample.write_bytes(b"public CMS fixture")
+        command = ("cms", "-encrypt", "-binary", "-in", sample, "-outform", "DER", "-aes256-wrap")
+
+        profiles = [
+            ("single-recipient", openssl(*command, "-aes-256-gcm", "-recip", certificate,
+                                         "-recip", extra, "-recip_kdf", "HKDF-SHA256").stdout),
+            ("ML-KEM-1024", openssl(*command, "-aes-256-gcm", "-recip", smaller,
+                                    "-recip_kdf", "HKDF-SHA256").stdout),
+            ("AES-256-GCM", openssl(*command, "-aes-128-gcm", "-recip", certificate,
+                                    "-recip_kdf", "HKDF-SHA256").stdout),
+            ("HKDF-SHA256", openssl(*command, "-aes-256-gcm", "-recip", certificate,
+                                    "-recip_kdf", "HKDF-SHA384").stdout),
+            ("authenticated envelope type", openssl(*command, "-aes-256-cbc", "-recip", certificate,
+                                                     "-recip_kdf", "HKDF-SHA256").stdout),
+        ]
+        valid = sealer._encrypt(sample.read_bytes(), certificate)
+        profiles.extend((("CMS envelope", valid + b"\x00"), ("truncated CMS", valid[:-1])))
+        for error, ciphertext in profiles:
+            with self.subTest(error=error), patch.object(receiver.subprocess, "run") as decrypt:
+                with self.assertRaisesRegex(receiver.EnvelopeError, error):
+                    self.receive(ciphertext, bundle, key)
+                decrypt.assert_not_called()
+
+    def test_receiver_binds_pending_identity_certificate_and_operation(self) -> None:
+        certificate, key = self.recipient("ML-KEM-1024")
+        other_certificate, _ = self.recipient("ML-KEM-1024")
+        release, audience = self.bundle("release", certificate)
+        promotion, _ = self.bundle("promotion", certificate)
+        token = "head.fixture.signature"
+        with patch.object(sealer, "_fetch_token", return_value=token):
+            ciphertext = self.seal(release, audience).read_bytes()
+
+        for override in ({"pending_request_id": str(uuid.uuid4())},
+                         {"pending_kind": "promotion"},
+                         {"recipient_certificate": other_certificate.read_bytes()}):
+            with self.subTest(fields=tuple(override)), patch.object(receiver.subprocess, "run") as decrypt:
+                with self.assertRaisesRegex(receiver.EnvelopeError, "pending"):
+                    self.receive(ciphertext, release, key, **override)
+                decrypt.assert_not_called()
+        with self.assertRaisesRegex(receiver.EnvelopeError, "sealed approval does not match"):
+            self.receive(ciphertext, promotion, key)
+
+    def test_receiver_requires_canonical_approval_and_compact_token(self) -> None:
+        certificate, key = self.recipient("ML-KEM-1024")
+        bundle, audience = self.bundle("release", certificate)
+        approval = {
+            "schema": receiver.ENVELOPE_SCHEMA,
+            "request_sha256": audience.rsplit(":", 1)[1],
+            "oidc_token": "head.fixture.signature",
+        }
+        for error, data in (
+            ("canonical sealed approval", json.dumps(approval).encode()),
+            ("does not match", request.canonical_json(approval | {"unreviewed": True})),
+            ("does not match", request.canonical_json(approval | {"schema": "previous"})),
+            ("invalid compact JWT", request.canonical_json(approval | {"oidc_token": "invalid"})),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(receiver.EnvelopeError, error):
+                self.receive(sealer._encrypt(data, certificate), bundle, key)
+
+    def test_receiver_matches_certificate_even_when_the_private_key_is_reused(self) -> None:
+        certificate, key = self.recipient("ML-KEM-1024")
+        other, _ = self.recipient("ML-KEM-1024", reuse_key=key)
+        bundle, audience = self.bundle("release", certificate)
+        approval = request.canonical_json({
+            "schema": receiver.ENVELOPE_SCHEMA,
+            "request_sha256": audience.rsplit(":", 1)[1],
+            "oidc_token": "head.fixture.signature",
+        })
+        ciphertext = sealer._encrypt(approval, other)
+        with self.assertRaisesRegex(receiver.EnvelopeError, "recipient matching"):
+            self.receive(ciphertext, bundle, key)
+
+    def test_sender_checks_cms_profile_before_requesting_oidc(self) -> None:
+        certificate, _ = self.recipient("ML-KEM-1024")
+        bundle, audience = self.bundle("release", certificate)
+        spawn = subprocess.run
+
+        def use_other_cipher(arguments, **options):
+            if arguments[:3] == ["openssl", "cms", "-encrypt"]:
+                arguments = ["-aes-128-gcm" if value == "-aes-256-gcm" else value for value in arguments]
+            return spawn(arguments, **options)
+
+        with patch.object(sealer.subprocess, "run", side_effect=use_other_cipher), \
+                patch.object(sealer, "_fetch_token") as mint:
+            with self.assertRaisesRegex(receiver.EnvelopeError, "AES-256-GCM"):
+                self.seal(bundle, audience)
+            mint.assert_not_called()
+        self.assertFalse((bundle / "authorization.cms").exists())
 
     def test_rejects_other_recipient_types_before_minting(self) -> None:
         for algorithm in ("RSA", "ML-KEM-768", "ML-DSA-87"):

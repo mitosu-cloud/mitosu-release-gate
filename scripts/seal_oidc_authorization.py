@@ -11,26 +11,23 @@ import http.client
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from release_gate.envelope import ENVELOPE_SCHEMA, MAX_REQUEST_BYTES, validate_cms_profile
+from release_gate.request import canonical_json
 
 ISSUER = "https://token.actions.githubusercontent.com"
 AUDIENCE_PREFIX = "urn:mitosu:release-gate:v1:"
-ENVELOPE_SCHEMA = "io.mitosu.sealed-release-authorization/v2"
 MAX_RESPONSE_BYTES = 1024 * 1024
-MAX_REQUEST_BYTES = 64 * 1024
 AUTHORITY_ENV = "MITOSU_RELEASE_RECIPIENT_CA_B64"
-
-
-def _canonical_json(value: dict[str, Any]) -> bytes:
-    return (
-        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        + "\n"
-    ).encode("ascii")
 
 
 def _decode_payload_without_verification(token: str) -> dict[str, Any]:
@@ -59,7 +56,7 @@ def _validate_request(
         request = json.loads(request_bytes)
     except json.JSONDecodeError as error:
         raise RuntimeError("canonical request is invalid JSON") from error
-    if not isinstance(request, dict) or _canonical_json(request) != request_bytes:
+    if not isinstance(request, dict) or canonical_json(request) != request_bytes:
         raise RuntimeError("request bytes are not canonical")
 
     digest = hashlib.sha256(request_bytes).hexdigest()
@@ -228,6 +225,7 @@ def _encrypt(plaintext: bytes, recipient: Path) -> bytes:
     )
     if result.returncode != 0 or not result.stdout:
         raise RuntimeError("OpenSSL failed to encrypt with the required CMS recipient profile")
+    validate_cms_profile(result.stdout)
     return result.stdout
 
 
@@ -237,7 +235,7 @@ def _seal(
     certificate_path: Path,
     output_path: Path,
 ) -> None:
-    plaintext = _canonical_json(
+    plaintext = canonical_json(
         {
             "oidc_token": token,
             "request_sha256": digest,

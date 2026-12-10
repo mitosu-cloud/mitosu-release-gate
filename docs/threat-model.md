@@ -41,9 +41,12 @@ single-use authorization names the exact private inputs and evidence it sees.
 4. The runner requests a GitHub OIDC JWT whose `aud` is the request SHA-256,
    embeds it with that digest in a canonical envelope, encrypts the envelope to
    the one-time certificate, and uploads only ciphertext and public data.
-5. The controller downloads the artifact, checks the request against its pending
-   operation, decrypts in memory, and verifies the JWT signature against GitHub's
-   OIDC JWKS. It validates every claim in the policy, exact workflow SHA, times,
+5. The controller downloads the artifact and checks the request against its
+   pending operation. The receiver requires the exact CMS profile before
+   decryption, authenticates in memory with the pending certificate and key,
+   and matches the recovered request digest. The controller verifies the JWT
+   signature against GitHub's OIDC JWKS. It validates every claim in the policy,
+   exact workflow SHA, times,
    audience/digest, environment subject, and run metadata, and separately checks
    through GitHub's API that `main` still has the required ruleset, that the
    environment still names the pinned reviewer, and that the run's review
