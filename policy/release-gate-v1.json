@@ -3,6 +3,7 @@
   "issuer": "https://token.actions.githubusercontent.com",
   "gate_repository": "mitosu-cloud/mitosu-release-gate",
   "gate_repository_id": "1353141754",
+  "gate_repository_owner_id": "243647144",
   "gate_repository_visibility": "public",
   "allowed_actor_ids": [
     "1031878"
@@ -32,13 +33,11 @@
   "authorizations": {
     "release": {
       "environment": "agent-release-approve",
-      "subject": "repo:mitosu-cloud/mitosu-release-gate:environment:agent-release-approve",
       "workflow_ref": "mitosu-cloud/mitosu-release-gate/.github/workflows/authorize-release.yml@refs/heads/main",
       "audience_prefix": "urn:mitosu:release-gate:v1:release:sha256:"
     },
     "promotion": {
       "environment": "agent-release-promote",
-      "subject": "repo:mitosu-cloud/mitosu-release-gate:environment:agent-release-promote",
       "workflow_ref": "mitosu-cloud/mitosu-release-gate/.github/workflows/authorize-promotion.yml@refs/heads/main",
       "audience_prefix": "urn:mitosu:release-gate:v1:promotion:sha256:"
     }
@@ -53,6 +52,7 @@
     "jti",
     "repository",
     "repository_id",
+    "repository_owner_id",
     "repository_visibility",
     "actor_id",
     "event_name",

@@ -69,7 +69,22 @@ Use a supported OpenSSL release with ML-KEM-1024 and CMS KEMRecipientInfo suppor
 
 Use `release_gate.envelope.unseal_for_pending_request` after the private controller has checked the request facts and run against its pending operation. Pass those exact accepted request bytes, the pending operation ID and kind, and the certificate and key selected from private state. The receiver bounds the DER input and requires one ML-KEM-1024 recipient, HKDF-SHA256, AES-256 key wrap, and AES-256-GCM with a 16-byte tag. OpenSSL authenticates the envelope in memory and matches the selected certificate. The receiver then checks the canonical plaintext and its request digest.
 
-Pass the returned `UnverifiedOidc` token and expected audience directly to the controller's GitHub JWT verifier. The controller still verifies the GitHub signature and claims, the review and exact release evidence, and consumes the replay ledger before acting. Qualify both release and promotion on the private controller before enabling the workflows. [ML-KEM in CMS](https://www.rfc-editor.org/rfc/rfc9936.html)
+Pass the result and exact accepted request bytes to
+`release_gate.oidc.verify_oidc` with the independently approved workflow
+commit for that operation. The verifier fetches GitHub signing keys over
+HTTPS and verifies the RS256 signature, immutable owner and repository
+IDs in the environment subject, workflow and run identity, audience and
+freshness. The returned identity contains only the bound request digest,
+operation, expiration and replay identifiers.
+
+Verify the live branch rules, required review and private release evidence
+against that identity. Use `release_gate.ledger.initialize_ledger` in
+private controller storage and call `consume_oidc` inside the transaction
+that advances the pending operation. Commit it before starting a signing
+or promotion action. The ledger rejects reuse of any token ID, pending
+UUID or run attempt. Qualify both operations on the private controller
+before enabling the workflows.
+[GitHub OIDC claims](https://docs.github.com/en/actions/reference/security/oidc) · [ML-KEM in CMS](https://www.rfc-editor.org/rfc/rfc9936.html)
 
 ## Local checks
 

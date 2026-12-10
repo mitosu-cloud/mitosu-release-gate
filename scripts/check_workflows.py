@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -99,9 +100,14 @@ def main() -> None:
         else:
             check_ci_workflow(text)
 
-    policy = (ROOT / "policy" / "release-gate-v1.json").read_text(encoding="utf-8")
+    policy = json.loads((ROOT / "policy" / "release-gate-v1.json").read_text(encoding="utf-8"))
+    if not re.fullmatch(r"[1-9][0-9]*", policy.get("gate_repository_owner_id", "")):
+        fail("policy requires the immutable GitHub repository owner ID")
     for name, environment in APPROVAL_WORKFLOWS.items():
-        if name not in policy or environment not in policy:
+        kind = name.removeprefix("authorize-").removesuffix(".yml")
+        expected_ref = f'{policy["gate_repository"]}/.github/workflows/{name}@{policy["ref"]}'
+        rule = policy["authorizations"][kind]
+        if rule["workflow_ref"] != expected_ref or rule["environment"] != environment:
             fail(f"policy does not bind {name} to {environment}")
 
     print("release-gate workflow invariants passed")

@@ -45,9 +45,9 @@ single-use authorization names the exact private inputs and evidence it sees.
    pending operation. The receiver requires the exact CMS profile before
    decryption, authenticates in memory with the pending certificate and key,
    and matches the recovered request digest. The controller verifies the JWT
-   signature against GitHub's OIDC JWKS. It validates every claim in the policy,
-   exact workflow SHA, times,
-   audience/digest, environment subject, and run metadata, and separately checks
+   signature against GitHub's OIDC JWKS. It validates the exact workflow
+   SHA, times, audience/digest, run metadata and environment subject with
+   immutable owner and repository IDs. It separately checks
    through GitHub's API that `main` still has the required ruleset, that the
    environment still names the pinned reviewer, and that the run's review
    history records that reviewer approving the exact environment.
