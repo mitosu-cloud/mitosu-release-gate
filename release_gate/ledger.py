@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 
-from .oidc import VerifiedOidc
+from .review import ReviewedApproval
 
 
 _SCHEMA = """
@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS consumed_release_approvals (
     run_attempt INTEGER NOT NULL,
     request_sha256 TEXT NOT NULL,
     kind TEXT NOT NULL,
+    environment_id INTEGER NOT NULL,
+    reviewer_id INTEGER NOT NULL,
     consumed_at INTEGER NOT NULL,
     PRIMARY KEY (run_id, run_attempt)
 ) WITHOUT ROWID
@@ -31,24 +33,27 @@ def initialize_ledger(connection: sqlite3.Connection) -> None:
     connection.execute(_SCHEMA)
 
 
-def consume_oidc(connection: sqlite3.Connection, approval: VerifiedOidc) -> None:
-    """Reserve all replay identifiers after the controller verifies live evidence.
+def consume_oidc(connection: sqlite3.Connection, review: ReviewedApproval) -> None:
+    """Reserve all replay identifiers for an approval with a verified live review.
 
     The caller owns the transaction and commits this insert with the pending
     operation's state change before using the approval.
     """
     if not connection.in_transaction:
         raise ReplayError("An active private controller transaction is required")
+    if not isinstance(review, ReviewedApproval):
+        raise ReplayError("A verified live review is required")
+    approval = review.identity
     now = int(time.time())
     if approval.expires_at <= now:
         raise ReplayError("The approval expired before it could be consumed")
     try:
         connection.execute(
             "INSERT INTO consumed_release_approvals "
-            "(jti, request_id, run_id, run_attempt, request_sha256, kind, consumed_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "(jti, request_id, run_id, run_attempt, request_sha256, kind, environment_id, reviewer_id, consumed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (approval.jti, approval.request_id, approval.run_id, approval.run_attempt,
-             approval.request_sha256, approval.kind, now),
+             approval.request_sha256, approval.kind, review.environment_id, review.reviewer_id, now),
         )
     except sqlite3.IntegrityError:
         raise ReplayError("The approval conflicts with a consumed token, pending request or run attempt") from None

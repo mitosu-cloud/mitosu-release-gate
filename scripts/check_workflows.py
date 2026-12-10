@@ -103,12 +103,21 @@ def main() -> None:
     policy = json.loads((ROOT / "policy" / "release-gate-v1.json").read_text(encoding="utf-8"))
     if not re.fullmatch(r"[1-9][0-9]*", policy.get("gate_repository_owner_id", "")):
         fail("policy requires the immutable GitHub repository owner ID")
+    environment_ids = set()
     for name, environment in APPROVAL_WORKFLOWS.items():
         kind = name.removeprefix("authorize-").removesuffix(".yml")
         expected_ref = f'{policy["gate_repository"]}/.github/workflows/{name}@{policy["ref"]}'
         rule = policy["authorizations"][kind]
         if rule["workflow_ref"] != expected_ref or rule["environment"] != environment:
             fail(f"policy does not bind {name} to {environment}")
+        environment_id = rule.get("environment_id")
+        if type(environment_id) is not int or environment_id <= 0 or environment_id in environment_ids:
+            fail(f"policy requires a distinct GitHub environment ID for {name}")
+        environment_ids.add(environment_id)
+        title = rule.get("run_title")
+        expected_title = f"run-name: {title} " + "${{ inputs.version }} / ${{ inputs.controller_request_id }}"
+        if not isinstance(title, str) or not title or expected_title not in (WORKFLOW_DIRECTORY / name).read_text().splitlines():
+            fail(f"policy does not bind the dispatch title for {name}")
 
     print("release-gate workflow invariants passed")
 

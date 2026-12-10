@@ -15,6 +15,10 @@
   "event_name": "workflow_dispatch",
   "ref": "refs/heads/main",
   "require_live_branch_protection": true,
+  "required_status_check": {
+    "context": "Validate source-free gate",
+    "app_id": 15368
+  },
   "runner_environment": "self-hosted",
   "source_repository": "mitosu-cloud/mitosuagent",
   "maximum_request_age_seconds": 480,
@@ -33,11 +37,15 @@
   "authorizations": {
     "release": {
       "environment": "agent-release-approve",
+      "environment_id": 21125708401,
+      "run_title": "Release",
       "workflow_ref": "mitosu-cloud/mitosu-release-gate/.github/workflows/authorize-release.yml@refs/heads/main",
       "audience_prefix": "urn:mitosu:release-gate:v1:release:sha256:"
     },
     "promotion": {
       "environment": "agent-release-promote",
+      "environment_id": 21125710264,
+      "run_title": "Promote",
       "workflow_ref": "mitosu-cloud/mitosu-release-gate/.github/workflows/authorize-promotion.yml@refs/heads/main",
       "audience_prefix": "urn:mitosu:release-gate:v1:promotion:sha256:"
     }

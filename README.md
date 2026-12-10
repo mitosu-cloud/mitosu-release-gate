@@ -48,9 +48,12 @@ controller remains fail-closed and authoritative.
   disposable zero-trust runners, has no credential or private/LAN/production
   access, and uses the unique `mitosu-public-gate-ci` label. The VM is destroyed
   after each job and the group is never shared with another repository.
-- Branch protection or a ruleset on `main`, including pull requests, passing CI,
-  and CODEOWNERS coverage for workflow/policy changes. The private controller
-  separately pins accepted workflow commits.
+- Classic branch protection on `main` requires a current pull-request review,
+  CODEOWNERS review and the pinned CI check. Apply it to administrators and
+  disallow pull-request bypass, force pushes and branch deletion. The private
+  controller separately pins accepted workflow commits.
+- Each approval environment allows deployments only from `main`, uses its
+  pinned reviewer and environment ID, and disables administrator bypass.
 
 Never add repository secrets, private source, product artifacts, deployment
 credentials, signing credentials, or a pull-request-triggered job targeting the
@@ -77,16 +80,27 @@ IDs in the environment subject, workflow and run identity, audience and
 freshness. The returned identity contains only the bound request digest,
 operation, expiration and replay identifiers.
 
-Verify the live branch rules, required review and private release evidence
-against that identity. Use `release_gate.ledger.initialize_ledger` in
-private controller storage and call `consume_oidc` inside the transaction
-that advances the pending operation. Commit it before starting a signing
-or promotion action. The ledger rejects reuse of any token ID, pending
-UUID or run attempt. Qualify both operations on the private controller
-before enabling the workflows.
-[GitHub OIDC claims](https://docs.github.com/en/actions/reference/security/oidc) · [ML-KEM in CMS](https://www.rfc-editor.org/rfc/rfc9936.html)
+Pass that identity and the same accepted request bytes to
+`release_gate.review.verify_live_review`. Supply a separate GitHub REST
+credential scoped to read Actions, Administration and Metadata on the gate
+repository. The verifier checks the current branch and environment protections
+and requires a recorded approval from the pinned reviewer for the exact
+environment and successful dispatch. GitHub exposes review history at run scope.
+Use the first run attempt only. Retry with a fresh dispatch and pending UUID.
+The `verify_protections` preflight can check either environment before dispatch.
+
+Verify private release evidence against the reviewed identity. Use
+`release_gate.ledger.initialize_ledger` in private controller storage and pass
+the reviewed approval to `consume_oidc` inside the transaction that advances
+the pending operation. Commit it before starting signing or promotion. The
+ledger records the reviewer's ID and environment ID and rejects reuse of the
+token ID, pending UUID or run attempt. Qualify both operations on the private
+controller before enabling the workflows.
+[GitHub OIDC claims](https://docs.github.com/en/actions/reference/security/oidc) · [GitHub review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run) · [ML-KEM in CMS](https://www.rfc-editor.org/rfc/rfc9936.html)
 
 ## Local checks
+
+Use Python 3.10 or newer and a supported OpenSSL with CMS KEM support.
 
 ```sh
 python3 -m unittest discover -s tests -v

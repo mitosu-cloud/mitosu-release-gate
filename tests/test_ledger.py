@@ -11,6 +11,7 @@ import uuid
 
 from release_gate.ledger import ReplayError, consume_oidc, initialize_ledger
 from release_gate.oidc import VerifiedOidc
+from release_gate.review import ReviewedApproval
 
 
 class ReplayLedgerTests(unittest.TestCase):
@@ -21,16 +22,20 @@ class ReplayLedgerTests(unittest.TestCase):
         self.approval = VerifiedOidc(
             "release", "a" * 64, str(uuid.uuid4()), str(uuid.uuid4()), 123, 1, int(time.time()) + 90,
         )
+        self.review = ReviewedApproval(self.approval, 1, 2)
         with closing(sqlite3.connect(self.database)) as connection:
             initialize_ledger(connection)
 
     def consume(self, approval):
         with closing(sqlite3.connect(self.database, timeout=10)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            consume_oidc(connection, approval)
+            consume_oidc(connection, replace(self.review, identity=approval))
 
     def test_each_replay_identifier_is_unique_across_reopened_connections(self):
         self.consume(self.approval)
+        with closing(sqlite3.connect(self.database)) as connection:
+            receipt = connection.execute("SELECT environment_id, reviewer_id FROM consumed_release_approvals")
+            self.assertEqual(receipt.fetchone(), (1, 2))
         fresh_id, fresh_jti = str(uuid.uuid4()), str(uuid.uuid4())
         for attempt in (
             replace(self.approval, request_id=fresh_id, run_attempt=2),
@@ -44,7 +49,7 @@ class ReplayLedgerTests(unittest.TestCase):
     def test_rollback_releases_all_identifiers_and_retry_remains_atomic(self):
         with closing(sqlite3.connect(self.database)) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            consume_oidc(connection, self.approval)
+            consume_oidc(connection, self.review)
             connection.rollback()
         self.consume(self.approval)
         with self.assertRaises(ReplayError):
@@ -53,10 +58,12 @@ class ReplayLedgerTests(unittest.TestCase):
     def test_expired_approval_or_missing_transaction_leaves_ledger_empty(self):
         with closing(sqlite3.connect(self.database)) as connection:
             with self.assertRaisesRegex(ReplayError, "active"):
-                consume_oidc(connection, self.approval)
+                consume_oidc(connection, self.review)
             connection.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(ReplayError, "verified live review"):
+                consume_oidc(connection, self.approval)
             with self.assertRaisesRegex(ReplayError, "expired"):
-                consume_oidc(connection, replace(self.approval, expires_at=0))
+                consume_oidc(connection, replace(self.review, identity=replace(self.approval, expires_at=0)))
             self.assertEqual(connection.execute("SELECT count(*) FROM consumed_release_approvals").fetchone(), (0,))
 
     def test_concurrent_consumption_has_one_winner(self):

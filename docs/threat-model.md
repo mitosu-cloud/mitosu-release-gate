@@ -23,8 +23,9 @@ single-use authorization names the exact private inputs and evidence it sees.
   request, the controller's public certificate, and CMS ciphertext only. It
   never contains the OIDC JWT or another bearer credential in plaintext.
 - **Private controller:** holds a one-time decryption private key, replay ledger,
-  private-repository read access, signing/notarization credentials, and release
-  state. It is the sole release authority.
+  private-repository read access, a separate gate repository REST read
+  credential, signing and notarization credentials, and release state. It is
+  the sole release authority.
 
 ## Authorization protocol
 
@@ -48,12 +49,16 @@ single-use authorization names the exact private inputs and evidence it sees.
    signature against GitHub's OIDC JWKS. It validates the exact workflow
    SHA, times, audience/digest, run metadata and environment subject with
    immutable owner and repository IDs. It separately checks
-   through GitHub's API that `main` still has the required ruleset, that the
-   environment still names the pinned reviewer, and that the run's review
-   history records that reviewer approving the exact environment.
-6. In one transaction the controller consumes the JWT `jti`, controller UUID,
-   and GitHub run/attempt. It then revalidates private source, build, artifact,
-   tag, and (for promotion) E2E evidence before acting.
+   through GitHub's API that `main` has the required branch protections and the
+   environment allows only `main`, names the pinned reviewer and disables
+   administrator bypass. The review history must contain that reviewer's
+   approval for the exact environment name and ID. GitHub's history is scoped
+   to the run, so the controller verifies it is still the completed first
+   attempt before and after reading the history.
+6. The controller revalidates private source, build, artifact, tag and (for
+   promotion) E2E evidence. In one transaction it consumes the JWT `jti`,
+   controller UUID and GitHub run identity with the reviewer's ID and
+   environment ID, then commits the pending state transition before acting.
 
 The release and promotion authorizations are deliberately different workflows,
 environments, subjects, audiences, request kinds, and ledger events. A release
