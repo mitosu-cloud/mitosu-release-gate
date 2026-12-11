@@ -21,9 +21,9 @@ from .request import _sha512, _version, canonical_json
 from .review import _get, _id, _object
 
 
-RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v2"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v2"
-REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot"}
+RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v3"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v3"
+REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot", "post_quantum_ssh"}
 RECEIPT_PREFIX = "clean-install-"
 TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
 MAX_RECEIPT_BYTES = 8192

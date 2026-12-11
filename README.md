@@ -159,13 +159,12 @@ Each approved run is a successful first dispatch on `main`. The
 reviewed test workflow publishes `clean-install-<target>` artifacts,
 each containing one `receipt.json`. Download the ZIPs into the private
 download directory as `<artifact-id>.zip`. A receipt has
-`schema` set to `io.mitosu.clean-install-evidence/v2`, plus `run_id`,
+`schema` set to `io.mitosu.clean-install-evidence/v3`, plus `run_id`,
 `target`, `version`, `release_url`, `manifest_sha512`, `bootstrap_sha512`,
-and `checks`. The checks record successful clean installation, scope
-identity, initial coordinator heartbeat, and coordinator heartbeat
-after reboot as `clean_install`, `scope_identity`, `initial_heartbeat`,
-and `heartbeat_after_reboot` booleans. The verifier requires reports
-for macOS and Linux and checks the ZIPs against GitHub's recorded digests.
+and `checks`. The verifier requires `clean_install`, `scope_identity`,
+`initial_heartbeat`, `heartbeat_after_reboot`, and `post_quantum_ssh`
+to be true. It requires receipts for macOS and Linux and checks the
+ZIPs against GitHub's recorded digests.
 
 Call `issue_committed_promotion` after the controller commits the
 review and its evidence digest. Supply the stable predecessor from the

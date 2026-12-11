@@ -145,6 +145,16 @@ with tempfile.TemporaryDirectory() as scratch:
         with self.assertRaisesRegex(evidence.EvidenceError, "differs from the committed promotion"):
             evidence.recheck_promotion(self.snapshot, digest)
 
+    def test_committed_evidence_requires_the_current_schema(self):
+        previous = json.loads(self.verify())
+        previous["schema"] = "io.mitosu.private-promotion-evidence/v2"
+        contents = request.canonical_json(previous)
+        saved = self.snapshot / "evidence.json"
+        saved.chmod(0o600)
+        saved.write_bytes(contents)
+        with self.assertRaisesRegex(evidence.EvidenceError, "is not a promotion receipt"):
+            evidence.recheck_promotion(self.snapshot, hashlib.sha512(contents).hexdigest())
+
     def test_rejects_a_failed_or_substituted_run(self):
         url = f"{self.base}/actions/runs/789"
         for field, value in (("run_attempt", 2), ("workflow_id", 51), ("head_sha", "d" * 40),
@@ -170,13 +180,16 @@ with tempfile.TemporaryDirectory() as scratch:
         with self.assertRaisesRegex(evidence.EvidenceError, "release proof did not verify"):
             self.verify()
 
-    def test_rejects_missing_reboot_evidence_or_the_wrong_release(self):
+    def test_rejects_missing_transport_or_reboot_evidence_and_the_wrong_release(self):
         entry, = self.catalog(789)
         path = self.downloads / f"{entry['id']}.zip"
         with ZipFile(path) as archive:
             initial = json.loads(archive.read("receipt.json"))
         for changed in (
             {"checks": initial["checks"] | {"heartbeat_after_reboot": False}},
+            {"checks": initial["checks"] | {"post_quantum_ssh": False}},
+            {"checks": {key: value for key, value in initial["checks"].items() if key != "post_quantum_ssh"}},
+            {"schema": "io.mitosu.clean-install-evidence/v2"},
             {"bootstrap_sha512": "d" * 128},
             {"release_url": "https://fixture.invalid/releases/1.2.3"},
         ):
