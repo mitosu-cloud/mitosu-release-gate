@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import tempfile
 from urllib.parse import quote
 from zipfile import ZipFile
 
@@ -39,6 +40,18 @@ ARTIFACT_DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 
 class EvidenceError(ValueError):
     """The private build failed release evidence verification."""
+
+
+def _release_facts(facts):
+    approved = _json_object(facts)
+    if (set(approved) != {"source_repository", "source_sha", "version", "build_run_id"}
+            or approved["source_repository"] != SOURCE_REPOSITORY or canonical_json(approved) != facts
+            or type(approved["build_run_id"]) is not int or approved["build_run_id"] <= 0
+            or not isinstance(approved["source_sha"], str) or not isinstance(approved["version"], str)):
+        raise EvidenceError("Invalid registered release build facts")
+    _sha(approved["source_sha"], "release source")
+    _version(approved["version"])
+    return approved
 
 
 def _archive_catalog(payload, repository_id, run_id, source):
@@ -151,14 +164,9 @@ class BuildEvidenceVerifier:
         if (type(self.repository_id) is not int or self.repository_id <= 0
                 or type(self.workflow_id) is not int or self.workflow_id <= 0):
             raise EvidenceError("Independently pinned private repository and workflow IDs are required")
-        approved = _json_object(facts)
-        if (set(approved) != {"source_repository", "source_sha", "version", "build_run_id"}
-                or approved["source_repository"] != SOURCE_REPOSITORY or canonical_json(approved) != facts
-                or type(approved["build_run_id"]) is not int or approved["build_run_id"] <= 0
-                or not isinstance(approved["source_sha"], str) or not isinstance(approved["version"], str)):
-            raise EvidenceError("Invalid registered release build facts")
-        source = _sha(approved["source_sha"], "release source")
-        version = _version(approved["version"])
+        approved = _release_facts(facts)
+        source = approved["source_sha"]
+        version = approved["version"]
         run_id = approved["build_run_id"]
         base = f"/repos/{SOURCE_REPOSITORY}"
         repository = _get(base, self.read_token)
@@ -219,8 +227,7 @@ class BuildEvidenceVerifier:
             raise
 
 
-def recheck_snapshot(snapshot: Path, committed_sha512: str) -> dict[str, Path]:
-    """Resolve only the archived inputs covered by the committed approval."""
+def _committed_receipt(snapshot, committed_sha512):
     receipt_file = snapshot / "evidence.json"
     fd = os.open(receipt_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -233,10 +240,73 @@ def recheck_snapshot(snapshot: Path, committed_sha512: str) -> dict[str, Path]:
     artifacts = _object(document.get("artifacts"))
     if document.get("schema") != "io.mitosu.private-build-evidence/v1" or artifacts.keys() != MEMBERS.keys():
         raise EvidenceError("The committed receipt is missing the release archives")
+    identifiers = set()
+    for record in artifacts.values():
+        record = _object(record)
+        if (set(record) != {"artifact_id", "size", "sha256", "sha512"}
+                or type(record["artifact_id"]) is not int or record["artifact_id"] <= 0
+                or record["artifact_id"] in identifiers or type(record["size"]) is not int or record["size"] <= 0
+                or not isinstance(record["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+                or not isinstance(record["sha512"], str) or not re.fullmatch(r"[0-9a-f]{128}", record["sha512"])):
+            raise EvidenceError("The committed receipt has invalid archive metadata")
+        identifiers.add(record["artifact_id"])
+    return document
+
+
+def recheck_snapshot(snapshot: Path, committed_sha512: str) -> dict[str, Path]:
+    """Resolve only the archived inputs covered by the committed approval."""
+    document = _committed_receipt(snapshot, committed_sha512)
     paths = {}
-    for name, record in artifacts.items():
+    for name, record in document["artifacts"].items():
         path = snapshot / f"{record['artifact_id']}.zip"
         if _archive_hashes(path, record["size"]) != (record["sha256"], record["sha512"]):
             raise EvidenceError("A staged archive differs from the committed approval")
         paths[name] = path
     return paths
+
+
+def stage_committed_release(connection, *, request_id: str, snapshot: Path, destination: Path) -> dict:
+    """Extract signing inputs from private copies authenticated by a committed release approval."""
+    if connection.in_transaction:
+        raise EvidenceError("Release staging requires a committed database state")
+    operation = connection.execute("""
+        SELECT pending.facts, pending.evidence_sha512
+        FROM pending_release_operations AS pending
+        JOIN consumed_release_approvals AS consumed ON consumed.request_id = pending.request_id
+        WHERE pending.request_id = ? AND pending.kind = 'release' AND consumed.kind = pending.kind
+            AND consumed.run_id = pending.gate_run_id AND consumed.run_attempt = 1
+            AND pending.evidence_sha512 IS NOT NULL
+    """, (request_id,)).fetchone()
+    if operation is None:
+        raise EvidenceError("No committed approval exists for this release")
+    facts, digest = operation
+    document = _committed_receipt(snapshot, digest)
+    release = _release_facts(facts)
+    if canonical_json(_object(document.get("release"))) != facts:
+        raise EvidenceError("The committed evidence names a different release")
+
+    destination.mkdir(mode=0o700)
+    try:
+        with tempfile.TemporaryDirectory(dir=destination) as scratch:
+            targets = {f"{PACKAGE}-{target}": target for target in (*LINUX_TARGETS, *APPLE_TARGETS)}
+            for name, record in sorted(document["artifacts"].items()):
+                filename = f"{record['artifact_id']}.zip"
+                archive_copy = Path(scratch) / filename
+                with archive_copy.open("xb") as output:
+                    hashes = _archive_hashes(snapshot / filename, record["size"], output)
+                if hashes != (record["sha256"], record["sha512"]):
+                    raise EvidenceError("A staged archive differs from the committed approval")
+                _verify_members(archive_copy, name, release["version"], release["source_sha"])
+                if name in targets or name == SBOM:
+                    folder = destination / ("sbom" if name == SBOM else targets[name])
+                    member = f"{PACKAGE}.spdx.json" if name == SBOM else PACKAGE
+                    folder.mkdir(mode=0o700)
+                    path = folder / member
+                    with ZipFile(archive_copy) as archive, archive.open(member) as source, path.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+                    path.chmod(0o600 if name == SBOM else 0o700)
+                archive_copy.unlink()
+        return release
+    except BaseException:
+        shutil.rmtree(destination)
+        raise

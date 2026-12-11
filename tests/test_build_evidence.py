@@ -185,6 +185,12 @@ class BuildEvidenceTests(unittest.TestCase):
             with connection:
                 controller.initialize_controller(connection)
                 controller.register_pending(connection, operation)
+            staged = self.root / "signing-inputs"
+            with self.assertRaisesRegex(build_evidence.EvidenceError, "No committed approval"):
+                build_evidence.stage_committed_release(
+                    connection, request_id=operation.request_id, snapshot=self.snapshot, destination=staged,
+                )
+            self.assertFalse(staged.exists())
             with patch.object(controller, "unseal_for_pending_request"), \
                     patch.object(controller, "verify_oidc", return_value=replace(identity, jti="verified")), \
                     patch.object(controller, "verify_live_review", return_value=ReviewedApproval(identity, 1, 2)), \
@@ -199,6 +205,27 @@ class BuildEvidenceTests(unittest.TestCase):
             paths = build_evidence.recheck_snapshot(self.snapshot, committed.evidence_sha512)
             self.assertEqual(paths.keys(), build_evidence.MEMBERS.keys())
             self.assertEqual(connection.execute("SELECT count(*) FROM consumed_release_approvals").fetchone(), (1,))
+            facts = build_evidence.stage_committed_release(
+                connection, request_id=operation.request_id, snapshot=self.snapshot, destination=staged,
+            )
+            self.assertEqual(facts, self.approved)
+            for target in (*build_evidence.APPLE_TARGETS, *build_evidence.LINUX_TARGETS):
+                payload = staged / target / build_evidence.PACKAGE
+                self.assertEqual(payload.read_text(), f"{build_evidence.PACKAGE}-{target}")
+                self.assertEqual(payload.stat().st_mode & 0o777, 0o700)
+            sbom = json.loads((staged / "sbom" / f"{build_evidence.PACKAGE}.spdx.json").read_bytes())
+            self.assertTrue(sbom["documentNamespace"].endswith(self.source))
+
+            archive = paths[build_evidence.SBOM]
+            data = archive.read_bytes()
+            archive.chmod(0o600)
+            archive.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            refused = self.root / "refused-inputs"
+            with self.assertRaisesRegex(build_evidence.EvidenceError, "archive differs"):
+                build_evidence.stage_committed_release(
+                    connection, request_id=operation.request_id, snapshot=self.snapshot, destination=refused,
+                )
+            self.assertFalse(refused.exists())
         with self.assertRaisesRegex(build_evidence.EvidenceError, "release signing only"):
             self.verify("promotion", b"{}")
 
@@ -207,6 +234,15 @@ class BuildEvidenceTests(unittest.TestCase):
         digest = hashlib.sha512(receipt).hexdigest()
         with self.assertRaisesRegex(build_evidence.EvidenceError, "receipt differs"):
             build_evidence.recheck_snapshot(self.snapshot, "0" * 128)
+        invalid = json.loads(receipt)
+        invalid["artifacts"][build_evidence.SBOM]["artifact_id"] = "../outside"
+        invalid_receipt = request.canonical_json(invalid)
+        receipt_file = self.snapshot / "evidence.json"
+        receipt_file.chmod(0o600)
+        receipt_file.write_bytes(invalid_receipt)
+        with self.assertRaisesRegex(build_evidence.EvidenceError, "invalid archive metadata"):
+            build_evidence.recheck_snapshot(self.snapshot, hashlib.sha512(invalid_receipt).hexdigest())
+        receipt_file.write_bytes(receipt)
         archive = next(iter(build_evidence.recheck_snapshot(self.snapshot, digest).values()))
         data = archive.read_bytes()
         archive.chmod(0o600)

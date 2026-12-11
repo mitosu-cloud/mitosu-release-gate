@@ -142,9 +142,13 @@ rechecks the run, artifact catalog and tag. The new private snapshot contains
 read-only ZIPs and a receipt with their SHA-256 and SHA-512 digests.
 
 Before signing, use `recheck_snapshot` with the evidence SHA-512 from the
-committed controller receipt. Use the returned archive paths as the signing
-inputs. Promotion uses a separate evidence verifier for the approved release
-manifest and clean-machine end-to-end runs.
+committed controller receipt when inspecting archived evidence. For release
+assembly, call `stage_committed_release` with a read-only controller database
+connection, the approved request ID, the private snapshot and a fresh staging
+path. It matches the consumed release approval to the pending operation and
+its exact facts. It verifies each private archive copy against the committed
+SHA-256 and SHA-512 before extracting the signing inputs. Promotion uses a
+separate evidence verifier for the approved manifest and clean-install runs.
 [Actions artifact API](https://docs.github.com/en/rest/actions/artifacts#list-workflow-run-artifacts) · [GitHub artifact digests](https://docs.github.com/en/actions/tutorials/store-and-share-data#validating-artifacts)
 
 ### Stable installer promotion evidence
