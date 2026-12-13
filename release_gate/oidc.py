@@ -23,7 +23,7 @@ from .request import SCHEMA, canonical_json, request_audience
 ISSUER_HOST = "token.actions.githubusercontent.com"
 JWKS_PATH = "/.well-known/jwks"
 MAX_JWKS_BYTES = 64 * 1024
-POLICY = Path(__file__).resolve().parents[1] / "policy" / "release-gate-v1.json"
+POLICY = Path(__file__).resolve().parents[1] / "policy" / "release-gate-v2.json"
 BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 
@@ -37,7 +37,7 @@ class VerifiedOidc:
     """Verified identity and replay identifiers for private controller checks."""
 
     kind: str
-    request_sha256: str
+    request_sha512: str
     request_id: str
     jti: str
     run_id: int
@@ -195,7 +195,7 @@ def verify_oidc(
             or request.get("schema") != SCHEMA or canonical_json(request) != accepted_request):
         raise OidcError("Invalid canonical release authorization request")
     rule = policy["authorizations"][kind]
-    digest = hashlib.sha256(accepted_request).hexdigest()
+    digest = hashlib.sha512(accepted_request).hexdigest()
     audience = request_audience(kind, digest)
     if approval.expected_audience != audience or audience != rule["audience_prefix"] + digest:
         raise OidcError("GitHub JWT audience is not bound to the accepted request")

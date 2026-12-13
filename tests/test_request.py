@@ -67,7 +67,7 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(
             request["controller"],
             {
-                "certificate_sha256": hashlib.sha256(CERTIFICATE).hexdigest(),
+                "certificate_sha512": hashlib.sha512(CERTIFICATE).hexdigest(),
                 "request_id": CONTROLLER_REQUEST_ID,
             },
         )
@@ -87,10 +87,10 @@ class RequestTests(unittest.TestCase):
         self.assertTrue(encoded.endswith(b"\n"))
         self.assertEqual(encoded, canonical_json(json.loads(encoded)))
         digest = request_digest(request)
-        self.assertEqual(digest, hashlib.sha256(encoded).hexdigest())
+        self.assertEqual(digest, hashlib.sha512(encoded).hexdigest())
         self.assertEqual(
             request_audience("release", digest),
-            f"urn:mitosu:release-gate:v1:release:sha256:{digest}",
+            f"urn:mitosu:release-gate:v2:release:sha512:{digest}",
         )
 
     def test_context_must_match_exact_public_gate_identity(self) -> None:
@@ -191,10 +191,11 @@ class RequestTests(unittest.TestCase):
             digest, audience = write_request_bundle(request, CERTIFICATE, output)
             self.assertEqual(digest, request_digest(request))
             self.assertEqual(audience, request_audience("release", digest))
+            self.assertEqual((output / "request.sha512").read_text(), f"{digest}  request.json\n")
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
             for name in (
                 "request.json",
-                "request.sha256",
+                "request.sha512",
                 "controller-certificate.pem",
             ):
                 self.assertEqual(stat.S_IMODE((output / name).stat().st_mode), 0o600)

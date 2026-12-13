@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS consumed_release_approvals (
     request_id TEXT NOT NULL UNIQUE,
     run_id INTEGER NOT NULL,
     run_attempt INTEGER NOT NULL,
-    request_sha256 TEXT NOT NULL,
+    request_sha512 TEXT NOT NULL,
     kind TEXT NOT NULL,
     environment_id INTEGER NOT NULL,
     reviewer_id INTEGER NOT NULL,
@@ -30,6 +30,9 @@ class ReplayError(ValueError):
 
 def initialize_ledger(connection: sqlite3.Connection) -> None:
     """Create the receipt table in private controller storage."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(consumed_release_approvals)")}
+    if columns and "request_sha512" not in columns:
+        raise ReplayError("The approval ledger requires a fresh release authorization database")
     connection.execute(_SCHEMA)
 
 
@@ -50,10 +53,10 @@ def consume_oidc(connection: sqlite3.Connection, review: ReviewedApproval) -> No
     try:
         connection.execute(
             "INSERT INTO consumed_release_approvals "
-            "(jti, request_id, run_id, run_attempt, request_sha256, kind, environment_id, reviewer_id, consumed_at) "
+            "(jti, request_id, run_id, run_attempt, request_sha512, kind, environment_id, reviewer_id, consumed_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (approval.jti, approval.request_id, approval.run_id, approval.run_attempt,
-             approval.request_sha256, approval.kind, review.environment_id, review.reviewer_id, now),
+             approval.request_sha512, approval.kind, review.environment_id, review.reviewer_id, now),
         )
     except sqlite3.IntegrityError:
         raise ReplayError("The approval conflicts with a consumed token, pending request or run attempt") from None

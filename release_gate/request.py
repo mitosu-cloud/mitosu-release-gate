@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
-SCHEMA = "io.mitosu.release-authorization/v1"
+SCHEMA = "io.mitosu.release-authorization/v2"
 GATE_REPOSITORY = "mitosu-cloud/mitosu-release-gate"
 GATE_REPOSITORY_ID = "1353141754"
 SOURCE_REPOSITORY = "mitosu-cloud/mitosuagent"
@@ -32,7 +32,7 @@ WORKFLOW_REFS = {
         "authorize-promotion.yml@refs/heads/main"
     ),
 }
-AUDIENCE_PREFIX = "urn:mitosu:release-gate:v1"
+AUDIENCE_PREFIX = "urn:mitosu:release-gate:v2"
 REQUEST_TTL = timedelta(minutes=8)
 
 _SEMVER = re.compile(
@@ -41,7 +41,6 @@ _SEMVER = re.compile(
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SHA512 = re.compile(r"^[0-9a-f]{128}$")
 _POSITIVE_INTEGER = re.compile(r"^[1-9][0-9]*$")
 _CERTIFICATE_BEGIN = b"-----BEGIN CERTIFICATE-----\n"
@@ -62,15 +61,15 @@ def canonical_json(value: Mapping[str, Any]) -> bytes:
 
 
 def request_digest(value: Mapping[str, Any]) -> str:
-    return hashlib.sha256(canonical_json(value)).hexdigest()
+    return hashlib.sha512(canonical_json(value)).hexdigest()
 
 
 def request_audience(kind: str, digest: str) -> str:
     if kind not in WORKFLOW_REFS:
         raise RequestError(f"unsupported authorization kind: {kind}")
-    if not _SHA256.fullmatch(digest):
-        raise RequestError("request digest must be lowercase SHA-256 hex")
-    return f"{AUDIENCE_PREFIX}:{kind}:sha256:{digest}"
+    if not _SHA512.fullmatch(digest):
+        raise RequestError("request digest must be lowercase SHA-512 hex")
+    return f"{AUDIENCE_PREFIX}:{kind}:sha512:{digest}"
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -159,7 +158,7 @@ def _controller_request(
     if parsed.version != 4 or str(parsed) != request_id:
         raise RequestError("controller request ID must be a canonical UUIDv4")
     return {
-        "certificate_sha256": hashlib.sha256(certificate).hexdigest(),
+        "certificate_sha512": hashlib.sha512(certificate).hexdigest(),
         "request_id": request_id,
     }
 
@@ -294,12 +293,12 @@ def write_request_bundle(
     output_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.chmod(output_directory, 0o700)
     request_bytes = canonical_json(request)
-    digest = hashlib.sha256(request_bytes).hexdigest()
+    digest = hashlib.sha512(request_bytes).hexdigest()
     audience = request_audience(str(request["kind"]), digest)
 
     for name, payload in (
         ("request.json", request_bytes),
-        ("request.sha256", f"{digest}  request.json\n".encode("ascii")),
+        ("request.sha512", f"{digest}  request.json\n".encode("ascii")),
         ("controller-certificate.pem", controller_certificate),
     ):
         path = output_directory / name

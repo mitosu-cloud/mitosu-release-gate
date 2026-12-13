@@ -20,7 +20,7 @@ class ReplayLedgerTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.database = Path(temporary.name) / "receipts.sqlite3"
         self.approval = VerifiedOidc(
-            "release", "a" * 64, str(uuid.uuid4()), str(uuid.uuid4()), 123, 1, int(time.time()) + 90,
+            "release", "a" * 128, str(uuid.uuid4()), str(uuid.uuid4()), 123, 1, int(time.time()) + 90,
         )
         self.review = ReviewedApproval(self.approval, 1, 2)
         with closing(sqlite3.connect(self.database)) as connection:
@@ -34,8 +34,8 @@ class ReplayLedgerTests(unittest.TestCase):
     def test_each_replay_identifier_is_unique_across_reopened_connections(self):
         self.consume(self.approval)
         with closing(sqlite3.connect(self.database)) as connection:
-            receipt = connection.execute("SELECT environment_id, reviewer_id FROM consumed_release_approvals")
-            self.assertEqual(receipt.fetchone(), (1, 2))
+            receipt = connection.execute("SELECT request_sha512, environment_id, reviewer_id FROM consumed_release_approvals")
+            self.assertEqual(receipt.fetchone(), (self.approval.request_sha512, 1, 2))
         fresh_id, fresh_jti = str(uuid.uuid4()), str(uuid.uuid4())
         for attempt in (
             replace(self.approval, request_id=fresh_id, run_attempt=2),

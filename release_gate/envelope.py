@@ -13,7 +13,7 @@ import tempfile
 from .request import SCHEMA as REQUEST_SCHEMA, canonical_json, request_audience
 
 
-ENVELOPE_SCHEMA = "io.mitosu.sealed-release-authorization/v2"
+ENVELOPE_SCHEMA = "io.mitosu.sealed-release-authorization/v3"
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 16_384
 MAX_PLAINTEXT_BYTES = MAX_TOKEN_BYTES + 256
@@ -179,9 +179,9 @@ def unseal_for_pending_request(
             or not isinstance(controller, dict) or controller.get("request_id") != pending_request_id):
         raise EnvelopeError("request does not match the pending operation")
     if (not 1 <= len(recipient_certificate) <= 16_384
-            or hashlib.sha256(recipient_certificate).hexdigest() != controller.get("certificate_sha256")):
+            or hashlib.sha512(recipient_certificate).hexdigest() != controller.get("certificate_sha512")):
         raise EnvelopeError("certificate does not match the pending request")
-    digest = hashlib.sha256(accepted_request).hexdigest()
+    digest = hashlib.sha512(accepted_request).hexdigest()
     audience = request_audience(pending_kind, digest)
 
     validate_cms_profile(ciphertext)
@@ -204,8 +204,8 @@ def unseal_for_pending_request(
         raise EnvelopeError("CMS authentication or recipient matching failed")
 
     approved = _canonical_object(result.stdout, MAX_PLAINTEXT_BYTES, "sealed approval")
-    if (set(approved) != {"schema", "request_sha256", "oidc_token"}
-            or approved["schema"] != ENVELOPE_SCHEMA or approved["request_sha256"] != digest):
+    if (set(approved) != {"schema", "request_sha512", "oidc_token"}
+            or approved["schema"] != ENVELOPE_SCHEMA or approved["request_sha512"] != digest):
         raise EnvelopeError("sealed approval does not match the pending request")
     token = approved["oidc_token"]
     if not isinstance(token, str) or len(token) > MAX_TOKEN_BYTES or not _COMPACT_JWT.fullmatch(token):

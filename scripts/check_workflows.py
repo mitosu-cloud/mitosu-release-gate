@@ -100,7 +100,7 @@ def main() -> None:
         else:
             check_ci_workflow(text)
 
-    policy = json.loads((ROOT / "policy" / "release-gate-v1.json").read_text(encoding="utf-8"))
+    policy = json.loads((ROOT / "policy" / "release-gate-v2.json").read_text(encoding="utf-8"))
     if not re.fullmatch(r"[1-9][0-9]*", policy.get("gate_repository_owner_id", "")):
         fail("policy requires the immutable GitHub repository owner ID")
     environment_ids = set()

@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from release_gate import controller, oidc, request, review
+from release_gate import controller, ledger, oidc, request, review
 from scripts import seal_oidc_authorization as sealer
 import test_oidc
 import test_review
@@ -27,9 +27,9 @@ class ControllerTests(unittest.TestCase):
     def pending(self, kind="release", certificate=b"fixture"):
         identity, raw_request, token, responses = test_review.ReviewTests().fixtures(kind)
         public = json.loads(raw_request)
-        public["controller"]["certificate_sha256"] = hashlib.sha256(certificate).hexdigest()
+        public["controller"]["certificate_sha512"] = hashlib.sha512(certificate).hexdigest()
         request_bytes = request.canonical_json(public)
-        identity = replace(identity, request_sha256=hashlib.sha256(request_bytes).hexdigest())
+        identity = replace(identity, request_sha512=hashlib.sha512(request_bytes).hexdigest())
         facts = request.canonical_json(public[kind])
         operation = controller.PendingOperation(
             identity.request_id, kind, identity.run_id, public["gate"]["workflow_sha"], certificate, facts,
@@ -76,7 +76,7 @@ class ControllerTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 certificate, key = keys.recipient("ML-KEM-1024")
                 database, operation, identity, inputs, responses = self.pending(kind, certificate.read_bytes())
-                digest = hashlib.sha256(inputs["request_bytes"]).hexdigest()
+                digest = hashlib.sha512(inputs["request_bytes"]).hexdigest()
                 _, claims = signer.fixtures(kind)
                 claims.update({
                     "aud": request.request_audience(kind, digest),
@@ -84,7 +84,7 @@ class ControllerTests(unittest.TestCase):
                     "jti": identity.jti, "run_id": str(operation.gate_run_id), "run_attempt": "1",
                 })
                 ciphertext = sealer._encrypt(request.canonical_json({
-                    "oidc_token": signer.sign(claims), "request_sha256": digest, "schema": sealer.ENVELOPE_SCHEMA,
+                    "oidc_token": signer.sign(claims), "request_sha512": digest, "schema": sealer.ENVELOPE_SCHEMA,
                 }), certificate)
                 inputs.update(ciphertext=ciphertext, recipient_key=key)
                 verify = Mock(return_value=b"private evidence")
@@ -95,8 +95,24 @@ class ControllerTests(unittest.TestCase):
                         self.consume(database, inputs, verify)
                 verify.assert_called_once_with(kind, operation.facts)
                 self.assertEqual(committed.review.identity.request_id, operation.request_id)
-                self.assertEqual(committed.review.identity.request_sha256, digest)
+                self.assertEqual(committed.review.identity.request_sha512, digest)
                 self.assertEqual(self.state(database), (hashlib.sha512(b"private evidence").hexdigest(), 1))
+
+    def test_initialization_rejects_previous_storage_without_changing_it(self):
+        for table, old_column, error in (
+            ("pending_release_operations", "certificate_sha256", controller.ControllerError),
+            ("consumed_release_approvals", "request_sha256", ledger.ReplayError),
+        ):
+            with self.subTest(table=table), closing(sqlite3.connect(":memory:")) as connection:
+                connection.execute(f"CREATE TABLE {table} ({old_column} TEXT NOT NULL)")
+                connection.execute(f"INSERT INTO {table} VALUES ('previous digest')")
+                with self.assertRaisesRegex(error, "fresh release authorization database"):
+                    controller.initialize_controller(connection)
+                self.assertEqual(connection.execute(f"SELECT * FROM {table}").fetchall(), [("previous digest",)])
+                self.assertEqual(
+                    connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall(),
+                    [(table,)],
+                )
 
     def test_rejects_mismatched_inputs_before_unsealing(self):
         database, _, _, inputs, _ = self.pending()

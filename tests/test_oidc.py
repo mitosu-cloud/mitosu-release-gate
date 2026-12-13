@@ -69,7 +69,7 @@ class VerificationTests(unittest.TestCase):
         environment = rule["environment"]
         claims = {
             "iss": self.policy["issuer"],
-            "aud": request.request_audience(kind, hashlib.sha256(accepted).hexdigest()),
+            "aud": request.request_audience(kind, hashlib.sha512(accepted).hexdigest()),
             "sub": f"repo:{owner}@243647144/{repo}@1353141754:environment:{environment}",
             "exp": int(NOW.timestamp()) + 300,
             "iat": int(NOW.timestamp()),
@@ -113,7 +113,7 @@ class VerificationTests(unittest.TestCase):
                 self.assertEqual((result.kind, result.jti, result.run_id, result.run_attempt),
                                  (kind, claims["jti"], 123, 2))
                 self.assertEqual(result.request_id, json.loads(accepted)["controller"]["request_id"])
-                self.assertEqual(result.request_sha256, hashlib.sha256(accepted).hexdigest())
+                self.assertEqual(result.request_sha512, hashlib.sha512(accepted).hexdigest())
                 self.assertEqual(result.expires_at, claims["exp"])
 
     def test_rejects_a_valid_signature_with_unapproved_claims(self):
@@ -149,6 +149,17 @@ class VerificationTests(unittest.TestCase):
         alternate, _ = self.fixtures("release")
         with self.assertRaisesRegex(oidc.OidcError, "not bound"):
             self.verify(alternate, claims)
+
+    def test_rejects_previous_request_schema_and_audience(self):
+        accepted, claims = self.fixtures("release")
+        previous = json.loads(accepted) | {"schema": "io.mitosu.release-authorization/v1"}
+        previous_audience = f"urn:mitosu:release-gate:v1:release:sha256:{hashlib.sha256(accepted).hexdigest()}"
+        with self.assertRaisesRegex(oidc.OidcError, "Invalid canonical release authorization request"):
+            self.verify(request.canonical_json(previous), claims)
+        with self.assertRaisesRegex(oidc.OidcError, "audience is not bound"):
+            self.verify(accepted, claims | {"aud": previous_audience})
+        with self.assertRaisesRegex(oidc.OidcError, "does not match aud"):
+            self.verify(accepted, claims | {"aud": previous_audience}, audience=claims["aud"])
 
     def test_rejects_token_selected_key_locations_and_duplicate_signing_keys(self):
         accepted, claims = self.fixtures("release")

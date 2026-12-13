@@ -6,7 +6,7 @@ reviewers on environments in private repositories.
 
 The gate never checks out private source, builds a product, signs an artifact,
 holds a credential, or deploys anything. A reviewed workflow creates a
-short-lived GitHub OIDC identity token whose audience is bound to the SHA-256
+short-lived GitHub OIDC identity token whose audience is bound to the SHA-512
 digest of a canonical release request. A private controller verifies that token
 and independently verifies every private release fact before it may act.
 
@@ -68,7 +68,7 @@ stops on redirects before sealing an authorization.
 
 Set `MITOSU_RELEASE_RECIPIENT_CA_B64` on each protected approval environment to the unwrapped Base64 encoding of its independently approved ML-DSA-87 CA certificate in PEM format. Keep the corresponding signing key under private controller custody. Create the CA with `CA:true,pathlen:0`, certificate-signing key usage and a subject key identifier. Issue each short-lived ML-KEM-1024 recipient certificate directly from that CA with `CA:false`, `keyEncipherment` and an authority key identifier. The runner verifies the chain, validity and key algorithms before it requests a GitHub token. The dispatch input supplies only the recipient certificate.
 
-Use a supported OpenSSL release with ML-KEM-1024 and CMS KEMRecipientInfo support on the approval and CI runners and on the private controller. Before requesting a token, the workflow encrypts a public test message and checks its DER profile. It checks the actual envelope again before uploading. The interoperability tests exercise the executable named `openssl` on `PATH`. Generate a new ML-KEM-1024 key for each pending operation on the controller. Issue its X.509 recipient certificate using a separate signing key. The request binds the exact PEM certificate to the controller UUID and the OIDC audience.
+Use a supported OpenSSL release with ML-KEM-1024 and CMS KEMRecipientInfo support on the approval and CI runners and on the private controller. The runner and CI need the `openssl cms -recip_kdf` option to select HKDF-SHA256 explicitly. Before requesting a token, the workflow encrypts a public test message and checks its DER profile. It checks the actual envelope again before uploading. The interoperability tests exercise the executable named `openssl` on `PATH`. Generate a new ML-KEM-1024 key for each pending operation on the controller. Issue its X.509 recipient certificate using a separate signing key. The request binds the exact PEM certificate to the controller UUID and the OIDC audience.
 
 Initialize the private SQLite database with
 `release_gate.controller.initialize_controller`. Use `register_pending`
@@ -78,6 +78,10 @@ recipient certificate. Commit that record before retrieving the approval.
 The facts are the canonical JSON bytes of the operation object, such as
 the source revision, build run and version for a release. The private
 controller obtains them from its own dispatch record.
+
+Request v2 and sealed approval v3 both require SHA-512 request bindings.
+Use a fresh private database for this protocol version. Initialization
+rejects earlier database schemas and preserves their records.
 
 Call `authorize_pending` with a connection outside a transaction and the
 request ID, certificate and private key selected from private state. Supply
@@ -180,7 +184,8 @@ resulting JSON to the origin publisher.
 
 ## Local checks
 
-Use Python 3.10 or newer and a supported OpenSSL with CMS KEM support.
+Use Python 3.10 or newer and a supported OpenSSL with the CMS options above.
+[OpenSSL CMS options](https://docs.openssl.org/4.1/man1/openssl-cms/)
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -188,5 +193,5 @@ python3 scripts/check_workflows.py
 ```
 
 See [the threat model](docs/threat-model.md) and
-[`policy/release-gate-v1.json`](policy/release-gate-v1.json) for the claims the
+[`policy/release-gate-v2.json`](policy/release-gate-v2.json) for the claims the
 private controller must enforce.

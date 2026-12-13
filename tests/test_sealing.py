@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -30,7 +31,7 @@ def openssl(*arguments: str | Path, check: bool = True) -> subprocess.CompletedP
 
 class TokenRequestTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.audience = f"{sealer.AUDIENCE_PREFIX}release:sha256:{'a' * 64}"
+        self.audience = request.request_audience("release", "a" * 128)
         self.host = "fixture.actions.githubusercontent.com"
         environment = patch.dict(os.environ, {
             "ACTIONS_ID_TOKEN_REQUEST_URL": f"https://{self.host}/oidc/token?api-version=2.0",
@@ -201,8 +202,8 @@ class SealingTests(unittest.TestCase):
                 args = ("cms", "-decrypt", "-binary", "-inform", "DER", "-in", ciphertext, "-recip", certificate)
                 envelope = json.loads(openssl(*args, "-inkey", key).stdout)
                 self.assertEqual(envelope, {
-                    "oidc_token": token, "request_sha256": audience.rsplit(":", 1)[1],
-                    "schema": "io.mitosu.sealed-release-authorization/v2",
+                    "oidc_token": token, "request_sha512": audience.rsplit(":", 1)[1],
+                    "schema": "io.mitosu.sealed-release-authorization/v3",
                 })
                 received = self.receive(ciphertext.read_bytes(), bundle, key)
                 self.assertEqual(received.token, token)
@@ -271,11 +272,19 @@ class SealingTests(unittest.TestCase):
         bundle, audience = self.bundle("release", certificate)
         approval = {
             "schema": receiver.ENVELOPE_SCHEMA,
-            "request_sha256": audience.rsplit(":", 1)[1],
+            "request_sha512": audience.rsplit(":", 1)[1],
             "oidc_token": "head.fixture.signature",
+        }
+        previous_digest = hashlib.sha256((bundle / "request.json").read_bytes()).hexdigest()
+        previous = {
+            "schema": "io.mitosu.sealed-release-authorization/v2",
+            "request_sha256": previous_digest,
+            "oidc_token": approval["oidc_token"],
         }
         for error, data in (
             ("canonical sealed approval", json.dumps(approval).encode()),
+            ("does not match", request.canonical_json(previous)),
+            ("does not match", request.canonical_json(approval | {"request_sha512": previous_digest})),
             ("does not match", request.canonical_json(approval | {"unreviewed": True})),
             ("does not match", request.canonical_json(approval | {"schema": "previous"})),
             ("invalid compact JWT", request.canonical_json(approval | {"oidc_token": "invalid"})),
@@ -289,7 +298,7 @@ class SealingTests(unittest.TestCase):
         bundle, audience = self.bundle("release", certificate)
         approval = request.canonical_json({
             "schema": receiver.ENVELOPE_SCHEMA,
-            "request_sha256": audience.rsplit(":", 1)[1],
+            "request_sha512": audience.rsplit(":", 1)[1],
             "oidc_token": "head.fixture.signature",
         })
         ciphertext = sealer._encrypt(approval, other)
@@ -349,6 +358,28 @@ class SealingTests(unittest.TestCase):
                     self.seal(bundle, audience)
                 mint.assert_not_called()
             self.assertEqual(encrypt.call_count, 1)
+        self.assertFalse((bundle / "authorization.cms").exists())
+
+    def test_rejects_previous_request_bindings_before_minting(self) -> None:
+        certificate, _ = self.recipient("ML-KEM-1024")
+        bundle, _ = self.bundle("release", certificate)
+        request_path = bundle / "request.json"
+        current = json.loads(request_path.read_bytes())
+        previous_audience = f"urn:mitosu:release-gate:v1:release:sha256:{hashlib.sha256(request_path.read_bytes()).hexdigest()}"
+        previous = current | {"schema": "io.mitosu.release-authorization/v1"}
+        old_pin = current | {"controller": {
+            "request_id": current["controller"]["request_id"],
+            "certificate_sha256": hashlib.sha256(certificate.read_bytes()).hexdigest(),
+        }}
+        with patch.object(sealer, "_fetch_token") as mint:
+            with self.assertRaisesRegex(RuntimeError, "audience is not bound"):
+                self.seal(bundle, previous_audience)
+            for value, error in ((previous, "invalid release authorization request"), (old_pin, "certificate is not bound")):
+                with self.subTest(error=error):
+                    request_path.write_bytes(request.canonical_json(value))
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        self.seal(bundle, request.request_audience("release", request.request_digest(value)))
+            mint.assert_not_called()
         self.assertFalse((bundle / "authorization.cms").exists())
 
     def test_rejects_substituted_recipient_before_minting(self) -> None:

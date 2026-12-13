@@ -204,7 +204,7 @@ with tempfile.TemporaryDirectory() as scratch:
         public = json.loads(accepted)
         public["promotion"] = self.facts
         accepted = request.canonical_json(public)
-        identity = replace(identity, request_sha256=hashlib.sha256(accepted).hexdigest())
+        identity = replace(identity, request_sha512=hashlib.sha512(accepted).hexdigest())
         with connection:
             controller.initialize_controller(connection)
             controller.register_pending(connection, controller.PendingOperation(

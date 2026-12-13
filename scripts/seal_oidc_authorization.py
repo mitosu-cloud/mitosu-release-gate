@@ -22,10 +22,15 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from release_gate.envelope import ENVELOPE_SCHEMA, MAX_REQUEST_BYTES, validate_cms_profile
-from release_gate.request import canonical_json
+from release_gate.request import (
+    AUDIENCE_PREFIX,
+    SCHEMA as REQUEST_SCHEMA,
+    WORKFLOW_REFS,
+    canonical_json,
+    request_audience,
+)
 
 ISSUER = "https://token.actions.githubusercontent.com"
-AUDIENCE_PREFIX = "urn:mitosu:release-gate:v1:"
 MAX_RESPONSE_BYTES = 1024 * 1024
 AUTHORITY_ENV = "MITOSU_RELEASE_RECIPIENT_CA_B64"
 
@@ -59,17 +64,18 @@ def _validate_request(
     if not isinstance(request, dict) or canonical_json(request) != request_bytes:
         raise RuntimeError("request bytes are not canonical")
 
-    digest = hashlib.sha256(request_bytes).hexdigest()
     kind = request.get("kind")
-    expected_audience = f"{AUDIENCE_PREFIX}{kind}:sha256:{digest}"
-    if audience != expected_audience:
+    controller = request.get("controller")
+    if (request.get("schema") != REQUEST_SCHEMA or not isinstance(kind, str)
+            or kind not in WORKFLOW_REFS or not isinstance(controller, dict)):
+        raise RuntimeError("invalid release authorization request")
+
+    digest = hashlib.sha512(request_bytes).hexdigest()
+    if audience != request_audience(kind, digest):
         raise RuntimeError("OIDC audience is not bound to the request")
 
     certificate = certificate_path.read_bytes()
-    expected_certificate_digest = request.get("controller", {}).get(
-        "certificate_sha256"
-    )
-    if hashlib.sha256(certificate).hexdigest() != expected_certificate_digest:
+    if hashlib.sha512(certificate).hexdigest() != controller.get("certificate_sha512"):
         raise RuntimeError("controller certificate is not bound to the request")
     return certificate, digest
 
@@ -159,7 +165,7 @@ def _validate_certificate(certificate_path: Path, authority_path: Path) -> None:
 
 
 def _fetch_token(audience: str) -> str:
-    if not audience.startswith(AUDIENCE_PREFIX) or len(audience) > 256:
+    if not audience.startswith(f"{AUDIENCE_PREFIX}:") or len(audience) > 256:
         raise RuntimeError("refusing an audience outside the Mitosu gate namespace")
     request_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
@@ -238,7 +244,7 @@ def _seal(
     plaintext = canonical_json(
         {
             "oidc_token": token,
-            "request_sha256": digest,
+            "request_sha512": digest,
             "schema": ENVELOPE_SCHEMA,
         }
     )

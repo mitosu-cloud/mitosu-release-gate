@@ -38,8 +38,8 @@ single-use authorization names the exact private inputs and evidence it sees.
    certificate. GitHub's protected environment pauses before runner allocation.
 3. After review, the runner creates canonical request bytes. The request binds
    the operation facts, GitHub run identity, controller UUID, and certificate
-   SHA-256.
-4. The runner requests a GitHub OIDC JWT whose `aud` is the request SHA-256,
+   SHA-512.
+4. The runner requests a GitHub OIDC JWT whose `aud` is the request SHA-512,
    embeds it with that digest in a canonical envelope, encrypts the envelope to
    the one-time certificate, and uploads only ciphertext and public data.
 5. The controller downloads the artifact and checks the request against its

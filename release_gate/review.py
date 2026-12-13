@@ -212,7 +212,7 @@ def verify_live_review(
 ) -> ReviewedApproval:
     """Bind a recorded review to the exact, currently protected approval run."""
     if (not isinstance(approval, VerifiedOidc) or not 1 <= len(accepted_request) <= MAX_REQUEST_BYTES
-            or hashlib.sha256(accepted_request).hexdigest() != approval.request_sha256):
+            or hashlib.sha512(accepted_request).hexdigest() != approval.request_sha512):
         raise ReviewError("The review requires the exact OIDC-verified request")
     if type(approval.run_id) is not int or approval.run_id <= 0:
         raise ReviewError("Invalid approved GitHub run ID")

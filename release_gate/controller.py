@@ -22,13 +22,13 @@ CREATE TABLE IF NOT EXISTS pending_release_operations (
     kind TEXT NOT NULL CHECK (kind IN ('release', 'promotion')),
     gate_run_id INTEGER NOT NULL UNIQUE,
     workflow_sha TEXT NOT NULL,
-    certificate_sha256 TEXT NOT NULL UNIQUE,
+    certificate_sha512 TEXT NOT NULL UNIQUE,
     facts BLOB NOT NULL,
     evidence_sha512 TEXT
 ) WITHOUT ROWID
 """
 _SELECT_PENDING = """
-SELECT kind, gate_run_id, workflow_sha, certificate_sha256, facts
+SELECT kind, gate_run_id, workflow_sha, certificate_sha512, facts
 FROM pending_release_operations
 WHERE request_id = ? AND evidence_sha512 IS NULL
 """
@@ -56,6 +56,9 @@ class CommittedApproval:
 
 def initialize_controller(connection: sqlite3.Connection) -> None:
     """Initialize both tables in the same private SQLite database."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(pending_release_operations)")}
+    if columns and "certificate_sha512" not in columns:
+        raise ControllerError("The pending operations require a fresh release authorization database")
     initialize_ledger(connection)
     connection.execute(_CREATE_PENDING)
 
@@ -78,10 +81,10 @@ def register_pending(connection: sqlite3.Connection, operation: PendingOperation
     try:
         connection.execute("""
             INSERT INTO pending_release_operations
-                (request_id, kind, gate_run_id, workflow_sha, certificate_sha256, facts)
+                (request_id, kind, gate_run_id, workflow_sha, certificate_sha512, facts)
             VALUES (?, ?, ?, ?, ?, ?)
         """, (operation.request_id, operation.kind, operation.gate_run_id, operation.workflow_sha,
-              hashlib.sha256(operation.certificate).hexdigest(), operation.facts))
+              hashlib.sha512(operation.certificate).hexdigest(), operation.facts))
     except sqlite3.IntegrityError:
         raise ControllerError("The pending request, dispatch or recipient is already registered") from None
 
@@ -115,8 +118,8 @@ def authorize_pending(
         raise ControllerError("Authorization requires a connection without an active transaction")
 
     pending = _pending(connection, request_id)
-    kind, dispatched_run, workflow_sha, certificate_sha256, facts = pending
-    if hashlib.sha256(recipient_certificate).hexdigest() != certificate_sha256:
+    kind, dispatched_run, workflow_sha, certificate_sha512, facts = pending
+    if hashlib.sha512(recipient_certificate).hexdigest() != certificate_sha512:
         raise ControllerError("The private recipient differs from the registered certificate")
     if not 1 <= len(request_bytes) <= MAX_REQUEST_BYTES:
         raise ControllerError("Invalid public request size")
