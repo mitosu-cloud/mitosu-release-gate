@@ -63,7 +63,10 @@ class VerificationTests(unittest.TestCase):
         if kind == "release":
             approved = request.build_release_request(**common, source_sha="b" * 40, build_run_id="789")
         else:
-            approved = request.build_promotion_request(**common, manifest_sha512="c" * 128, e2e_run_ids=["789"])
+            approved = request.build_promotion_request(
+                **common, manifest_sha512="c" * 128, bootstrap_sha512="d" * 128,
+                previous_generation=0, previous_bootstrap_sha512=None, e2e_run_ids=["789"],
+            )
         accepted = request.canonical_json(approved)
         owner, repo = request.GATE_REPOSITORY.split("/")
         environment = rule["environment"]

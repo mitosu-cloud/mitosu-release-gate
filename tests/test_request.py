@@ -142,40 +142,50 @@ class RequestTests(unittest.TestCase):
                 with self.assertRaises(RequestError):
                     build_release_request(**(defaults | overrides))
 
-    def test_promotion_requires_unique_e2e_evidence(self) -> None:
-        with self.assertRaises(RequestError):
-            build_promotion_request(
-                version="0.1.0",
-                manifest_sha512="c" * 128,
-                e2e_run_ids=["11", "11"],
-                controller_request_id=CONTROLLER_REQUEST_ID,
-                controller_certificate=CERTIFICATE,
-                environment=github_environment("promotion"),
-                now=NOW,
-            )
-        request = build_promotion_request(
+    def promotion_request(self, **overrides):
+        defaults = dict(
             version="0.1.0",
             manifest_sha512="c" * 128,
+            bootstrap_sha512="d" * 128,
+            previous_generation=7,
+            previous_bootstrap_sha512="e" * 128,
             e2e_run_ids=["11", "12"],
             controller_request_id=CONTROLLER_REQUEST_ID,
             controller_certificate=CERTIFICATE,
             environment=github_environment("promotion"),
             now=NOW,
         )
-        self.assertEqual(request["promotion"]["e2e_run_ids"], [11, 12])
-        self.assertEqual(request["promotion"]["manifest_sha512"], "c" * 128)
+        return build_promotion_request(**(defaults | overrides))
 
-    def test_promotion_rejects_sha256_manifest_digest(self) -> None:
-        with self.assertRaisesRegex(RequestError, "manifest digest must be lowercase SHA-512"):
-            build_promotion_request(
-                version="0.1.0",
-                manifest_sha512="c" * 64,
-                e2e_run_ids=["11", "12"],
-                controller_request_id=CONTROLLER_REQUEST_ID,
-                controller_certificate=CERTIFICATE,
-                environment=github_environment("promotion"),
-                now=NOW,
-            )
+    def test_promotion_requires_unique_e2e_evidence(self) -> None:
+        with self.assertRaises(RequestError):
+            self.promotion_request(e2e_run_ids=["11", "11"])
+        request = self.promotion_request()
+        self.assertEqual(request["promotion"]["e2e_run_ids"], [11, 12])
+
+    def test_promotion_audience_binds_bootstrap_and_previous_state(self) -> None:
+        request = self.promotion_request()
+        self.assertEqual(request["promotion"]["bootstrap_sha512"], "d" * 128)
+        self.assertEqual(request["promotion"]["previous_generation"], 7)
+        self.assertEqual(request["promotion"]["previous_bootstrap_sha512"], "e" * 128)
+        audience = request_audience("promotion", request_digest(request))
+        for change in (
+            {"manifest_sha512": "a" * 128}, {"bootstrap_sha512": "b" * 128},
+            {"previous_generation": 8}, {"previous_bootstrap_sha512": "f" * 128},
+        ):
+            with self.subTest(change=change):
+                self.assertNotEqual(audience, request_audience("promotion", request_digest(self.promotion_request(**change))))
+        empty = self.promotion_request(previous_generation=0, previous_bootstrap_sha512=None)
+        self.assertIsNone(empty["promotion"]["previous_bootstrap_sha512"])
+
+    def test_promotion_rejects_invalid_digests_and_previous_state(self) -> None:
+        for change in (
+            {"manifest_sha512": "c" * 64}, {"bootstrap_sha512": "d" * 64},
+            {"previous_bootstrap_sha512": "e" * 64}, {"previous_bootstrap_sha512": None},
+            {"previous_generation": True}, {"previous_generation": -1}, {"previous_generation": 2**63 - 1},
+        ):
+            with self.subTest(change=change), self.assertRaises(RequestError):
+                self.promotion_request(**change)
 
     def test_certificate_decode_is_strict(self) -> None:
         encoded = base64.b64encode(CERTIFICATE).decode("ascii")

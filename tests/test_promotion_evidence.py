@@ -68,16 +68,13 @@ with tempfile.TemporaryDirectory() as scratch:
         self.version = "1.2.3"
         self.manifest.write_bytes(f"MITOSU_INSTALL_RELEASE_V2\nversion\t{self.version}\n".encode())
         self.bootstrap.write_bytes(b"#!/bin/sh\nexit 0\n")
-        manifest = hashlib.sha512(self.manifest.read_bytes())
         bootstrap = hashlib.sha512(self.bootstrap.read_bytes())
-        message = b"mitosu-release-bundle-v2\0" + manifest.digest() + bootstrap.digest()
-        transcript = self.root / "transcript"
-        transcript.write_bytes(message)
-        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.private,
-                        "-in", transcript, "-out", self.proof], check=True, capture_output=True)
+        self.sign_bundle()
         self.facts = {
             "version": self.version, "e2e_run_ids": [456, 789],
             "manifest_sha512": hashlib.sha512(self.manifest.read_bytes()).hexdigest(),
+            "bootstrap_sha512": bootstrap.hexdigest(),
+            "previous_generation": 0, "previous_bootstrap_sha512": None,
         }
         self.bundle = evidence.PublishedRelease(self.manifest, self.bootstrap, self.proof, self.public,
                                                self.bundle_verifier)
@@ -110,6 +107,14 @@ with tempfile.TemporaryDirectory() as scratch:
                        "checks": {name: True for name in evidence.REQUIRED_CHECKS}}
             self.write_receipt(entry, receipt)
             self.responses[f"{url}/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [entry]}
+
+    def sign_bundle(self):
+        manifest_digest = hashlib.sha512(self.manifest.read_bytes()).digest()
+        bootstrap_digest = hashlib.sha512(self.bootstrap.read_bytes()).digest()
+        transcript = self.root / "transcript"
+        transcript.write_bytes(b"mitosu-release-bundle-v2\0" + manifest_digest + bootstrap_digest)
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.private,
+                        "-in", transcript, "-out", self.proof], check=True, capture_output=True)
 
     def write_receipt(self, entry, receipt):
         path = self.downloads / f"{entry['id']}.zip"
@@ -147,7 +152,7 @@ with tempfile.TemporaryDirectory() as scratch:
 
     def test_committed_evidence_requires_the_current_schema(self):
         previous = json.loads(self.verify())
-        previous["schema"] = "io.mitosu.private-promotion-evidence/v2"
+        previous["schema"] = "io.mitosu.private-promotion-evidence/v3"
         contents = request.canonical_json(previous)
         saved = self.snapshot / "evidence.json"
         saved.chmod(0o600)
@@ -177,6 +182,13 @@ with tempfile.TemporaryDirectory() as scratch:
             self.verify()
         self.manifest.write_bytes(original)
         self.bootstrap.write_bytes(b"another bootstrap")
+        self.sign_bundle()
+        with self.assertRaisesRegex(evidence.EvidenceError, "bootstrap differs from the approved digest"):
+            self.verify()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_rejects_an_invalid_bundle_signature(self):
+        self.proof.write_bytes(b"?" * evidence.SIGNATURE_BYTES)
         with self.assertRaisesRegex(evidence.EvidenceError, "release proof did not verify"):
             self.verify()
 
@@ -230,8 +242,12 @@ with tempfile.TemporaryDirectory() as scratch:
     def test_issues_one_origin_proof_for_one_predecessor(self):
         configured = os.environ.get("MITOSU_STABLE_PROMOTION_TOOL")
         signer = Path(configured) if configured else Path("fixture-signer")
+        stable = self.root / "stable-bootstrap"
+        stable.write_bytes(b"previous installer")
+        predecessor_digest = hashlib.sha512(stable.read_bytes()).hexdigest()
+        self.facts["previous_bootstrap_sha512"] = predecessor_digest
         placeholder = request.canonical_json({
-            "previous_generation": 0, "previous_bootstrap_sha512": None,
+            "previous_generation": 0, "previous_bootstrap_sha512": predecessor_digest,
             "signature": base64.b64encode(b"?" * evidence.SIGNATURE_BYTES).decode(),
         })
         stub = nullcontext() if configured else patch.object(
@@ -241,7 +257,7 @@ with tempfile.TemporaryDirectory() as scratch:
             committed = self.authorize(connection)
             inputs = {
                 "request_id": committed.review.identity.request_id, "snapshot": self.snapshot,
-                "previous_generation": 0, "previous_bootstrap_sha512": None,
+                "previous_generation": 0, "previous_bootstrap_sha512": predecessor_digest,
                 "signer": signer, "public_key": self.promotion_public, "private_key": self.promotion_private,
             }
             with stub as mock_sign:
@@ -249,9 +265,18 @@ with tempfile.TemporaryDirectory() as scratch:
                     evidence.issue_committed_promotion(connection, **(inputs | {"request_id": "unknown"}))
                 with self.assertRaisesRegex(evidence.EvidenceError, "require different keys"):
                     evidence.issue_committed_promotion(connection, **(inputs | {"public_key": self.public}))
+                for generation, digest in ((0, "a" * 128), (1, predecessor_digest)):
+                    with self.subTest(generation=generation), self.assertRaisesRegex(
+                        evidence.EvidenceError, "differs from the reviewed promotion",
+                    ):
+                        evidence.issue_committed_promotion(connection, **(inputs | {
+                            "previous_generation": generation, "previous_bootstrap_sha512": digest,
+                        }))
+                if mock_sign:
+                    mock_sign.assert_not_called()
                 proof = evidence.issue_committed_promotion(connection, **inputs)
                 self.assertEqual(evidence.issue_committed_promotion(connection, **inputs), proof)
-                with self.assertRaisesRegex(evidence.EvidenceError, "already been issued for a different"):
+                with self.assertRaisesRegex(evidence.EvidenceError, "differs from the reviewed promotion"):
                     evidence.issue_committed_promotion(connection, **(inputs | {
                         "previous_generation": 1, "previous_bootstrap_sha512": "a" * 128,
                     }))
@@ -260,7 +285,6 @@ with tempfile.TemporaryDirectory() as scratch:
         if configured:
             approval = self.root / "approval.json"
             approval.write_bytes(proof)
-            stable = self.root / "stable-bootstrap"
             subprocess.run(
                 [sys.executable, "-B", signer, "apply", "--stable-file", stable, "--version", self.version,
                  "--manifest", self.manifest, "--bootstrap", self.bootstrap, "--bundle-public-key", self.public,

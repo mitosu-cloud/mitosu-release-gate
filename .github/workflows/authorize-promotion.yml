@@ -12,6 +12,18 @@ on:
         description: Lowercase SHA-512 of the signed release manifest
         required: true
         type: string
+      bootstrap_sha512:
+        description: Lowercase SHA-512 of the signed installer bootstrap
+        required: true
+        type: string
+      previous_generation:
+        description: Current stable generation from the origin inspector
+        required: true
+        type: string
+      previous_bootstrap_sha512:
+        description: Current stable bootstrap SHA-512 (empty for an empty channel)
+        required: false
+        type: string
       e2e_run_ids:
         description: Comma-separated successful clean-machine E2E run IDs
         required: true
@@ -52,6 +64,9 @@ jobs:
         env:
           MITOSU_VERSION: ${{ inputs.version }}
           MITOSU_MANIFEST_SHA512: ${{ inputs.manifest_sha512 }}
+          MITOSU_BOOTSTRAP_SHA512: ${{ inputs.bootstrap_sha512 }}
+          MITOSU_PREVIOUS_GENERATION: ${{ inputs.previous_generation }}
+          MITOSU_PREVIOUS_BOOTSTRAP_SHA512: ${{ inputs.previous_bootstrap_sha512 }}
           MITOSU_E2E_RUN_IDS: ${{ inputs.e2e_run_ids }}
           MITOSU_CONTROLLER_REQUEST_ID: ${{ inputs.controller_request_id }}
           MITOSU_CONTROLLER_CERTIFICATE_B64: ${{ inputs.controller_certificate_b64 }}
@@ -64,6 +79,9 @@ jobs:
           python3 -m release_gate.request promotion \
             --version "$MITOSU_VERSION" \
             --manifest-sha512 "$MITOSU_MANIFEST_SHA512" \
+            --bootstrap-sha512 "$MITOSU_BOOTSTRAP_SHA512" \
+            --previous-generation "$MITOSU_PREVIOUS_GENERATION" \
+            --previous-bootstrap-sha512 "$MITOSU_PREVIOUS_BOOTSTRAP_SHA512" \
             "${run_arguments[@]}" \
             --controller-request-id "$MITOSU_CONTROLLER_REQUEST_ID" \
             --controller-certificate-b64 "$MITOSU_CONTROLLER_CERTIFICATE_B64" \

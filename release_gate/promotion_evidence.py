@@ -17,12 +17,12 @@ from zipfile import ZipFile
 
 from .build_evidence import APPLE_TARGETS, LINUX_TARGETS, MAIN, EvidenceError, _archive_hashes, archive_record
 from .oidc import SHA40, _json_object
-from .request import _sha512, _version, canonical_json
+from .request import RequestError, canonical_json, stable_predecessor, validate_promotion_facts
 from .review import _get, _id, _object
 
 
 RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v3"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v3"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v4"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot", "post_quantum_ssh"}
 RECEIPT_PREFIX = "clean-install-"
 TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
@@ -64,7 +64,7 @@ class PublishedRelease:
     approved_public_key: Path
     proof_verifier: Path
 
-    def stage(self, snapshot, version, expected_sha512):
+    def stage(self, snapshot, version, manifest_sha512, bootstrap_sha512):
         originals = (self.manifest, self.bootstrap, self.bundle_proof, self.approved_public_key)
         files = {}
         for (name, limit), original in zip(RELEASE_FILES.items(), originals, strict=True):
@@ -75,8 +75,10 @@ class PublishedRelease:
         rows = (snapshot / "manifest.tsv").read_bytes().splitlines()
         versions = [line for line in rows if line.startswith(b"version\t")]
         if (rows[:1] != [b"MITOSU_INSTALL_RELEASE_V2"]
-                or files["manifest.tsv"] != expected_sha512 or versions != [f"version\t{version}".encode()]):
+                or files["manifest.tsv"] != manifest_sha512 or versions != [f"version\t{version}".encode()]):
             raise EvidenceError("The signed release manifest differs from the approved version or digest")
+        if files["bootstrap"] != bootstrap_sha512:
+            raise EvidenceError("The signed release bootstrap differs from the approved digest")
         result = subprocess.run(
             [sys.executable, "-B", self.proof_verifier, "--public-key", snapshot / "bundle-public.der",
              "--manifest", snapshot / "manifest.tsv", "--bootstrap", snapshot / "bootstrap",
@@ -169,14 +171,14 @@ class PromotionEvidenceVerifier:
                 or not SHA40.fullmatch(self.workflow_sha)):
             raise EvidenceError("Independently pinned private test repository and workflow are required")
         approved = _json_object(facts)
-        ids = approved.get("e2e_run_ids")
-        if (set(approved) != {"version", "manifest_sha512", "e2e_run_ids"} or canonical_json(approved) != facts
-                or not isinstance(approved["version"], str) or not isinstance(approved["manifest_sha512"], str)
-                or not isinstance(ids, list) or not 1 <= len(ids) <= 16
-                or any(type(run_id) is not int or run_id <= 0 for run_id in ids) or len(set(ids)) != len(ids)):
+        if canonical_json(approved) != facts:
             raise EvidenceError("Invalid registered promotion facts")
-        version = _version(approved["version"])
-        manifest_sha512 = _sha512(approved["manifest_sha512"], "manifest digest")
+        try:
+            validate_promotion_facts(approved)
+        except RequestError as error:
+            raise EvidenceError(f"Invalid registered promotion facts: {error}") from error
+        version, manifest_sha512 = approved["version"], approved["manifest_sha512"]
+        bootstrap_sha512 = approved["bootstrap_sha512"]
         base = f"/repos/{self.repository}"
         repository = _get(base, self.read_token)
         if (repository.get("full_name") != self.repository or repository.get("private") is not True
@@ -185,10 +187,10 @@ class PromotionEvidenceVerifier:
 
         self.snapshot.mkdir(mode=0o700)
         try:
-            release = self.release.stage(self.snapshot, version, manifest_sha512)
+            release = self.release.stage(self.snapshot, version, manifest_sha512, bootstrap_sha512)
             receipt_records = []
             targets = set()
-            for run_id in ids:
+            for run_id in approved["e2e_run_ids"]:
                 url = f"{base}/actions/runs/{run_id}"
                 self._verify_run(url, run_id)
                 artifacts_url = f"{url}/artifacts?per_page=100"
@@ -197,7 +199,7 @@ class PromotionEvidenceVerifier:
                     expected = {
                         "schema": RECEIPT_SCHEMA, "run_id": run_id, "target": target, "version": version,
                         "release_url": f"https://install.mitosu.io/releases/{version}",
-                        "manifest_sha512": manifest_sha512, "bootstrap_sha512": release["bootstrap"],
+                        "manifest_sha512": manifest_sha512, "bootstrap_sha512": bootstrap_sha512,
                     }
                     receipt_records.append(self._stage_receipt(record, expected))
                     targets.add(target)
@@ -227,8 +229,17 @@ def _committed_evidence(snapshot, committed_sha512):
     receipt = _json_object(evidence)
     if receipt.get("schema") != EVIDENCE_SCHEMA:
         raise EvidenceError("The committed evidence is not a promotion receipt")
+    approved = _object(receipt.get("promotion"))
+    try:
+        validate_promotion_facts(approved)
+    except RequestError as error:
+        raise EvidenceError(f"Invalid committed promotion facts: {error}") from error
+    release = _object(receipt.get("release_sha512"))
+    if (release.get("manifest.tsv") != approved["manifest_sha512"]
+            or release.get("bootstrap") != approved["bootstrap_sha512"]):
+        raise EvidenceError("The committed release digests differ from the reviewed promotion")
     for name, limit in RELEASE_FILES.items():
-        if hashlib.sha512(_read_file(snapshot / name, limit)).hexdigest() != receipt["release_sha512"].get(name):
+        if hashlib.sha512(_read_file(snapshot / name, limit)).hexdigest() != release.get(name):
             raise EvidenceError("The staged release differs from the committed promotion")
     return receipt
 
@@ -253,12 +264,10 @@ def issue_committed_promotion(
     """Issue the origin proof once for the approved release and predecessor."""
     if connection.in_transaction:
         raise EvidenceError("Promotion issuance requires an independent database transaction")
-    if (type(previous_generation) is not int or not 0 <= previous_generation < 2**63 - 1
-            or (previous_generation and previous_bootstrap_sha512 is None)
-            or (previous_bootstrap_sha512 is not None
-                and not re.fullmatch(r"[0-9a-f]{128}", previous_bootstrap_sha512))):
-        raise EvidenceError("Invalid stable channel predecessor")
-    predecessor = previous_generation, previous_bootstrap_sha512
+    try:
+        predecessor = stable_predecessor(previous_generation, previous_bootstrap_sha512)
+    except RequestError as error:
+        raise EvidenceError(f"Invalid stable channel predecessor: {error}") from error
     connection.execute("BEGIN IMMEDIATE")
     try:
         pending = connection.execute("""
@@ -272,8 +281,11 @@ def issue_committed_promotion(
             raise EvidenceError("No committed approval exists for this promotion")
         facts, digest = pending
         receipt = _committed_evidence(snapshot, digest)
-        if canonical_json(receipt["promotion"]) != facts:
+        approved = receipt["promotion"]
+        if canonical_json(approved) != facts:
             raise EvidenceError("The committed evidence names a different promotion")
+        if predecessor != (approved["previous_generation"], approved["previous_bootstrap_sha512"]):
+            raise EvidenceError("The stable channel predecessor differs from the reviewed promotion")
 
         connection.execute(_ISSUANCE_SCHEMA)
         issued = connection.execute("""
@@ -288,7 +300,7 @@ def issue_committed_promotion(
             if hashlib.sha512(_read_file(public_key, DER_KEY_BYTES)).hexdigest() == receipt["release_sha512"]["bundle-public.der"]:
                 raise EvidenceError("Promotion and release signing require different keys")
             command = [
-                sys.executable, "-B", signer, "sign", "--version", receipt["promotion"]["version"],
+                sys.executable, "-B", signer, "sign", "--version", approved["version"],
                 "--manifest", snapshot / "manifest.tsv", "--bootstrap", snapshot / "bootstrap",
                 "--public-key", public_key, "--private-key", private_key,
                 "--previous-generation", str(previous_generation),

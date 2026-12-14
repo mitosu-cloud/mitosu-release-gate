@@ -162,6 +162,12 @@ controller's evidence callback for promotion. Pin the private test
 repository and workflow IDs, path and reviewed commit. Supply the
 immutable release's manifest, bootstrap and detached proof alongside
 the independently approved release key and the reviewed origin tools.
+Inspect the current stable state on the trusted origin before dispatch.
+Register and dispatch the release version, both signed SHA-512 digests,
+the clean-install run IDs, and the current stable generation and bootstrap
+SHA-512. For an empty channel, use generation zero and an empty previous
+digest. The canonical request records the empty digest as JSON null.
+These facts are bound to the OIDC audience and the private pending operation.
 
 Each approved run is a successful first dispatch on `main`. The
 reviewed test workflow publishes `clean-install-<target>` artifacts,
@@ -175,12 +181,14 @@ to be true. It requires receipts for macOS and Linux and checks the
 ZIPs against GitHub's recorded digests.
 
 Call `issue_committed_promotion` after the controller commits the
-review and its evidence digest. Supply the stable predecessor from the
-origin inspector and the independent promotion key. The issuer rechecks
-the approved snapshot and stores the detached approval before returning
-it. A retry for the same predecessor returns the stored bytes. A
-different predecessor requires a fresh reviewed approval. Pass the
-resulting JSON to the origin publisher.
+review and its evidence digest. Reinspect the stable state and supply it
+with the independent promotion key. The issuer checks it against the
+reviewed predecessor before signing, including on first issuance. It
+rechecks the approved snapshot and stores the detached approval before
+returning it. A retry for the reviewed predecessor returns the stored
+bytes. A changed predecessor requires a fresh reviewed authorization.
+Pass the resulting JSON to the origin publisher. The origin compares
+the predecessor under the promotion lock before changing the channel.
 
 ## Local checks
 

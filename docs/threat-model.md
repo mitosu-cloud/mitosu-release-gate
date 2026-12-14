@@ -57,6 +57,10 @@ single-use authorization names the exact private inputs and evidence it sees.
    attempt before and after reading the history.
 6. The private evidence verifier revalidates the source, build, artifact,
    tag and promotion E2E evidence against the registered operation facts.
+   A stable promotion binds the exact manifest and bootstrap digests and
+   the current stable generation and digest before review. The issuer
+   refuses a changed predecessor before signing. The origin rechecks it
+   under the promotion lock before applying the approval.
    In one transaction the controller rechecks those facts and consumes
    the JWT `jti`, controller UUID and GitHub run identity. It records the
    reviewer's ID, environment ID and SHA-512 of the accepted evidence

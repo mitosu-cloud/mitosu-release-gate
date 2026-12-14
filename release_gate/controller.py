@@ -12,7 +12,7 @@ import uuid
 from .envelope import MAX_REQUEST_BYTES, unseal_for_pending_request
 from .ledger import consume_oidc, initialize_ledger
 from .oidc import SHA40, _json_object, verify_oidc
-from .request import canonical_json
+from .request import RequestError, canonical_json, validate_promotion_facts
 from .review import ReviewedApproval, verify_live_review
 
 
@@ -131,6 +131,11 @@ def authorize_pending(
             or type(gate.get("run_attempt")) is not int or gate["run_attempt"] != 1
             or not isinstance(supplied_facts, dict) or canonical_json(supplied_facts) != facts):
         raise ControllerError("The public request differs from the private dispatch")
+    if kind == "promotion":
+        try:
+            validate_promotion_facts(supplied_facts)
+        except RequestError as error:
+            raise ControllerError(f"Invalid private promotion: {error}") from error
 
     envelope = unseal_for_pending_request(
         ciphertext, accepted_request=request_bytes, pending_request_id=request_id, pending_kind=kind,

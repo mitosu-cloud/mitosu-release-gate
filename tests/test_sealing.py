@@ -147,7 +147,9 @@ class SealingTests(unittest.TestCase):
         if kind == "release":
             arguments += ["--source-sha", "a" * 40, "--build-run-id", "11"]
         else:
-            arguments += ["--manifest-sha512", "b" * 128, "--e2e-run-id", "12"]
+            arguments += ["--manifest-sha512", "b" * 128, "--bootstrap-sha512", "c" * 128,
+                          "--previous-generation", "8", "--previous-bootstrap-sha512", "d" * 128,
+                          "--e2e-run-id", "12"]
         context = {
             "GITHUB_REPOSITORY": request.GATE_REPOSITORY,
             "GITHUB_REPOSITORY_ID": request.GATE_REPOSITORY_ID,

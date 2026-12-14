@@ -140,6 +140,25 @@ class ControllerTests(unittest.TestCase):
             self.consume(database, inputs, Mock(return_value=b""))
         self.assertEqual(self.state(database), (None, 0))
 
+    def test_rejects_changed_or_missing_promotion_state_before_unsealing(self):
+        database, operation, _, inputs, _ = self.pending("promotion")
+        public = json.loads(inputs["request_bytes"])
+        facts = public["promotion"]
+        with patch.object(controller, "unseal_for_pending_request") as unseal:
+            for change in ({"previous_generation": 1}, {"bootstrap_sha512": "f" * 128}):
+                given = public | {"promotion": facts | change}
+                with self.assertRaisesRegex(controller.ControllerError, "differs from the private dispatch"):
+                    self.consume(database, inputs | {"request_bytes": request.canonical_json(given)}, Mock())
+            previous = {key: facts[key] for key in ("version", "manifest_sha512", "e2e_run_ids")}
+            with closing(sqlite3.connect(database)) as connection, connection:
+                connection.execute("UPDATE pending_release_operations SET facts = ? WHERE request_id = ?",
+                                   (request.canonical_json(previous), operation.request_id))
+            given = public | {"promotion": previous}
+            with self.assertRaisesRegex(controller.ControllerError, "Invalid private promotion"):
+                self.consume(database, inputs | {"request_bytes": request.canonical_json(given)}, Mock())
+            unseal.assert_not_called()
+        self.assertEqual(self.state(database), (None, 0))
+
     def test_rechecks_private_operation_inside_the_write_transaction(self):
         database, operation, identity, inputs, _ = self.pending()
         self.mock_crypto(identity)

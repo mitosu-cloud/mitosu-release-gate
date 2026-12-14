@@ -109,9 +109,34 @@ def _sha(value: str, label: str) -> str:
 
 
 def _sha512(value: str, label: str) -> str:
-    if not _SHA512.fullmatch(value):
+    if not isinstance(value, str) or not _SHA512.fullmatch(value):
         raise RequestError(f"{label} must be lowercase SHA-512 hex")
     return value
+
+
+def stable_predecessor(generation: int, digest: str | None) -> tuple[int, str | None]:
+    if (type(generation) is not int or not 0 <= generation < 2**63 - 1
+            or (generation != 0 and digest is None)):
+        raise RequestError("invalid stable channel predecessor")
+    if digest is not None:
+        _sha512(digest, "previous bootstrap digest")
+    return generation, digest
+
+
+def validate_promotion_facts(facts: Mapping[str, Any]) -> None:
+    if (set(facts) != {"version", "manifest_sha512", "bootstrap_sha512", "e2e_run_ids",
+                       "previous_generation", "previous_bootstrap_sha512"}
+            or not isinstance(facts["version"], str)):
+        raise RequestError("invalid promotion facts")
+    _version(facts["version"])
+    _sha512(facts["manifest_sha512"], "manifest digest")
+    _sha512(facts["bootstrap_sha512"], "bootstrap digest")
+    stable_predecessor(facts["previous_generation"], facts["previous_bootstrap_sha512"])
+    run_ids = facts["e2e_run_ids"]
+    if (not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 16
+            or any(type(run_id) is not int or run_id <= 0 for run_id in run_ids)
+            or len(run_ids) != len(set(run_ids))):
+        raise RequestError("promotion requires one to sixteen unique positive E2E run IDs")
 
 
 def decode_controller_certificate(value: str) -> bytes:
@@ -254,20 +279,26 @@ def build_promotion_request(
     *,
     version: str,
     manifest_sha512: str,
+    bootstrap_sha512: str,
+    previous_generation: int,
+    previous_bootstrap_sha512: str | None,
     e2e_run_ids: Sequence[str],
     controller_request_id: str,
     controller_certificate: bytes,
     environment: Mapping[str, str],
     now: datetime,
 ) -> dict[str, Any]:
-    if not e2e_run_ids:
-        raise RequestError("at least one E2E run ID is required")
-    if len(e2e_run_ids) > 16:
-        raise RequestError("at most 16 E2E run IDs may be authorized")
-    parsed_run_ids = [_positive_integer(value, "E2E run ID") for value in e2e_run_ids]
-    if len(parsed_run_ids) != len(set(parsed_run_ids)):
-        raise RequestError("E2E run IDs must be unique")
-
+    if not 1 <= len(e2e_run_ids) <= 16:
+        raise RequestError("promotion requires one to sixteen E2E run IDs")
+    facts = {
+        "version": version,
+        "manifest_sha512": manifest_sha512,
+        "bootstrap_sha512": bootstrap_sha512,
+        "previous_generation": previous_generation,
+        "previous_bootstrap_sha512": previous_bootstrap_sha512,
+        "e2e_run_ids": [_positive_integer(value, "E2E run ID") for value in e2e_run_ids],
+    }
+    validate_promotion_facts(facts)
     request = _base_request(
         "promotion",
         environment,
@@ -275,11 +306,7 @@ def build_promotion_request(
         controller_request_id,
         controller_certificate,
     )
-    request["promotion"] = {
-        "e2e_run_ids": parsed_run_ids,
-        "manifest_sha512": _sha512(manifest_sha512, "manifest digest"),
-        "version": _version(version),
-    }
+    request["promotion"] = facts
     return request
 
 
@@ -335,6 +362,9 @@ def main() -> None:
     promotion = subparsers.add_parser("promotion")
     promotion.add_argument("--version", required=True)
     promotion.add_argument("--manifest-sha512", required=True)
+    promotion.add_argument("--bootstrap-sha512", required=True)
+    promotion.add_argument("--previous-generation", type=int, required=True)
+    promotion.add_argument("--previous-bootstrap-sha512")
     promotion.add_argument("--e2e-run-id", action="append", required=True)
     promotion.add_argument("--controller-request-id", required=True)
     promotion.add_argument("--controller-certificate-b64", required=True)
@@ -357,6 +387,9 @@ def main() -> None:
         request = build_promotion_request(
             version=arguments.version,
             manifest_sha512=arguments.manifest_sha512,
+            bootstrap_sha512=arguments.bootstrap_sha512,
+            previous_generation=arguments.previous_generation,
+            previous_bootstrap_sha512=arguments.previous_bootstrap_sha512 or None,
             e2e_run_ids=arguments.e2e_run_id,
             controller_request_id=arguments.controller_request_id,
             controller_certificate=certificate,
