@@ -46,13 +46,18 @@ import tempfile
 parser = argparse.ArgumentParser()
 for name in ('manifest', 'bootstrap', 'signature', 'public-key'):
     parser.add_argument('--' + name, type=Path, required=True)
+parser.add_argument('--print-bootstrap-sha512', action='store_true')
 args = parser.parse_args()
+bootstrap_sha512 = hashlib.sha512(args.bootstrap.read_bytes())
 with tempfile.TemporaryDirectory() as scratch:
     message = Path(scratch) / 'message'
     message.write_bytes(b'mitosu-release-bundle-v2\\0' + hashlib.sha512(args.manifest.read_bytes()).digest()
-                        + hashlib.sha512(args.bootstrap.read_bytes()).digest())
+                        + bootstrap_sha512.digest())
     subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER',
-                    '-inkey', args.public_key, '-in', message, '-sigfile', args.signature], check=True)
+                    '-inkey', args.public_key, '-in', message, '-sigfile', args.signature],
+                   check=True, stdout=subprocess.DEVNULL)
+if args.print_bootstrap_sha512:
+    print(bootstrap_sha512.hexdigest())
 """)
 
     def setUp(self):
@@ -191,6 +196,15 @@ with tempfile.TemporaryDirectory() as scratch:
         self.proof.write_bytes(b"?" * evidence.SIGNATURE_BYTES)
         with self.assertRaisesRegex(evidence.EvidenceError, "release proof did not verify"):
             self.verify()
+
+    def test_refuses_to_commit_evidence_without_the_verified_bootstrap_digest(self):
+        for stdout in (b"", b"0" * 128 + b"\n"):
+            with self.subTest(stdout=stdout):
+                response = subprocess.CompletedProcess([], 0, stdout, b"")
+                with patch.object(evidence.subprocess, "run", return_value=response):
+                    with self.assertRaisesRegex(evidence.EvidenceError, "release proof did not verify"):
+                        self.verify()
+                self.assertFalse(self.snapshot.exists())
 
     def test_rejects_missing_transport_or_reboot_evidence_and_the_wrong_release(self):
         entry, = self.catalog(789)

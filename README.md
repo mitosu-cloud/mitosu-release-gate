@@ -162,7 +162,9 @@ controller's evidence callback for promotion. Pin the private test
 repository and workflow IDs, path and reviewed commit. Supply the
 immutable release's manifest, bootstrap and detached proof alongside
 the independently approved release key and the reviewed origin tools.
-Inspect the current stable state on the trusted origin before dispatch.
+The bundle verifier must report the reviewed bootstrap SHA-512 after
+verifying the ML-DSA-87 signature. Inspect the current stable state on the
+trusted origin before dispatch.
 Register and dispatch the release version, both signed SHA-512 digests,
 the clean-install run IDs, and the current stable generation and bootstrap
 SHA-512. For an empty channel, use generation zero and an empty previous

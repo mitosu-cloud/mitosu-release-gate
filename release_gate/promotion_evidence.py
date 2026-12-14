@@ -82,10 +82,10 @@ class PublishedRelease:
         result = subprocess.run(
             [sys.executable, "-B", self.proof_verifier, "--public-key", snapshot / "bundle-public.der",
              "--manifest", snapshot / "manifest.tsv", "--bootstrap", snapshot / "bootstrap",
-             "--signature", snapshot / "bundle.ml-dsa-87.sig"],
+             "--signature", snapshot / "bundle.ml-dsa-87.sig", "--print-bootstrap-sha512"],
             capture_output=True, timeout=20, check=False,
         )
-        if result.returncode:
+        if result.returncode or result.stdout.splitlines() != [bootstrap_sha512.encode("ascii")]:
             raise EvidenceError("The ML-DSA-87 release proof did not verify")
         return files
 
