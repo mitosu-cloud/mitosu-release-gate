@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,100 @@ ARTIFACT_DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 
 class EvidenceError(ValueError):
     """The private build failed release evidence verification."""
+
+
+# Independently pin the 0x0022 provider in the private approval controller.
+OPENMLS_REVISION = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562"
+OPENMLS_SOURCE = (
+    f"Cargo source: git+https://github.com/openmls/openmls?rev={OPENMLS_REVISION}#{OPENMLS_REVISION}"
+)
+MLS_FEATURE = "draft-ietf-mls-pq-ciphersuites"
+REQUIRED_FEATURES = {
+    PACKAGE: {"managed-release", "mls-enrolled", "require-pq-coordinator-tls", "require-pq-runtime-pack"},
+    "mitosulib": {"mls-enrolled", "require-hybrid-coordinator", "require-hybrid-relay",
+                  "require-pq-admission", "require-pq-service-tls"},
+    "coordinator-client": {"require-hybrid-coordinator", "transport-014"},
+    "fssync": {"mls-durable", "mls-hybrid-preview"},
+    "hpke-rs": {"draft-ietf-hpke-pq"},
+    "openmls": set(),
+    "openmls_basic_credential": {MLS_FEATURE},
+    "openmls_rust_crypto": {MLS_FEATURE},
+    "openmls_traits": {MLS_FEATURE},
+    "openmls_memory_storage": set(),
+    "openmls_serialization_helpers": set(),
+}
+PRODUCTION_LINKS = {
+    PACKAGE: {"mitosulib", "coordinator-client", "fssync"},
+    "mitosulib": {"fssync", "coordinator-client", "openmls_traits"},
+    "fssync": {"openmls", "openmls_basic_credential", "openmls_rust_crypto", "openmls_traits", "hpke-rs"},
+    "openmls": {"openmls_serialization_helpers", "openmls_traits"},
+    "openmls_rust_crypto": {"openmls_memory_storage", "openmls_traits", "hpke-rs"},
+}
+
+
+def _managed_features(record):
+    comment = record.get("comment")
+    prefix = "Cargo features: "
+    if not isinstance(comment, str) or not comment.startswith(prefix):
+        raise EvidenceError("SBOM lacks Cargo feature evidence")
+    try:
+        features = json.loads(comment[len(prefix):])
+    except (ValueError, RecursionError):
+        raise EvidenceError("SBOM has malformed Cargo feature evidence") from None
+    if (not isinstance(features, list) or not all(isinstance(f, str) and f for f in features)
+            or features != sorted(set(features))):
+        raise EvidenceError("SBOM has ambiguous Cargo feature evidence")
+    return set(features)
+
+
+def _verify_managed_profile(sbom, version):
+    packages = sbom.get("packages")
+    links = sbom.get("relationships")
+    if (sbom.get("SPDXID") != "SPDXRef-DOCUMENT" or not isinstance(packages, list)
+            or not isinstance(links, list)):
+        raise EvidenceError("SBOM lacks the managed release graph")
+
+    ids = set()
+    required = {}
+    for item in packages:
+        if not isinstance(item, dict):
+            raise EvidenceError("SBOM has an invalid package")
+        name, key = item.get("name"), item.get("SPDXID")
+        if (not isinstance(name, str) or not name or not isinstance(key, str)
+                or not key.startswith("SPDXRef-Package-") or key in ids):
+            raise EvidenceError("SBOM package identities are ambiguous")
+        ids.add(key)
+        if name.startswith("openmls") and item.get("sourceInfo") != OPENMLS_SOURCE:
+            raise EvidenceError("SBOM uses a different OpenMLS revision")
+        if name in REQUIRED_FEATURES:
+            if name in required or not REQUIRED_FEATURES[name] <= _managed_features(item):
+                raise EvidenceError(f"SBOM requires one managed configuration for {name}")
+            required[name] = key
+            if name == PACKAGE and item.get("versionInfo") != version:
+                raise EvidenceError("SBOM root version differs from the approved release")
+
+    if required.keys() != REQUIRED_FEATURES.keys() or sbom.get("documentDescribes") != [required[PACKAGE]]:
+        raise EvidenceError("SBOM lacks the approved root or a required package")
+    roots = []
+    production = set()
+    for link in links:
+        if not isinstance(link, dict):
+            raise EvidenceError("SBOM has an invalid dependency link")
+        parent, child = link.get("spdxElementId"), link.get("relatedSpdxElement")
+        kind = link.get("relationshipType")
+        if kind == "DESCRIBES":
+            roots.append((parent, child))
+        elif (not isinstance(parent, str) or not isinstance(child, str) or parent not in ids
+              or child not in ids or kind not in ("DEPENDS_ON", "DEV_DEPENDENCY_OF", "BUILD_DEPENDENCY_OF")):
+            raise EvidenceError("SBOM has an unknown dependency link")
+        elif kind == "DEPENDS_ON":
+            production.add((parent, child))
+    if roots != [("SPDXRef-DOCUMENT", required[PACKAGE])]:
+        raise EvidenceError("SBOM describes a different release root")
+    for parent, children in PRODUCTION_LINKS.items():
+        for child in children:
+            if (required[parent], required[child]) not in production:
+                raise EvidenceError(f"SBOM lacks the production dependency from {parent} to {child}")
 
 
 def _release_facts(facts):
@@ -126,6 +221,7 @@ def _verify_members(archive_path, name, version, source):
             if (sbom.get("spdxVersion") != "SPDX-2.3" or sbom.get("name") != f"{PACKAGE}-{version}"
                     or sbom.get("documentNamespace") != f"https://spdx.mitosu.io/{PACKAGE}/{version}/{source}"):
                 raise EvidenceError("The distribution SBOM does not match the approved version and source")
+            _verify_managed_profile(sbom, version)
 
 
 @dataclass(frozen=True, slots=True)

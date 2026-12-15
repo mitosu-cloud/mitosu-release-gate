@@ -63,13 +63,104 @@ class BuildEvidenceTests(unittest.TestCase):
                 "id": self.run_id, "head_repository_id": self.repository_id, "repository_id": self.repository_id,
                 "head_branch": "main", "head_sha": self.source,
             }}
-            sbom = json.dumps({
-                "spdxVersion": "SPDX-2.3", "name": f"{build_evidence.PACKAGE}-{self.version}",
-                "documentNamespace": f"https://spdx.mitosu.io/{build_evidence.PACKAGE}/{self.version}/{self.source}",
-            })
+            sbom = json.dumps(self.inventory())
             self.write_zip(entry, {member: sbom if name == build_evidence.SBOM else name for member in members})
             archives.append(entry)
         self.responses[self.artifacts] = {"total_count": len(archives), "artifacts": archives}
+
+    def inventory(self):
+        root = build_evidence.PACKAGE
+        revision = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562"
+        mls = ["draft-ietf-mls-pq-ciphersuites"]
+        features = {
+            root: ["managed-release", "mls-enrolled", "require-pq-coordinator-tls", "require-pq-runtime-pack"],
+            "mitosulib": ["mls-enrolled", "require-hybrid-coordinator", "require-hybrid-relay",
+                          "require-pq-admission", "require-pq-service-tls"],
+            "coordinator-client": ["require-hybrid-coordinator", "transport-014"],
+            "fssync": ["mls-durable", "mls-hybrid-preview"],
+            "hpke-rs": ["draft-ietf-hpke-pq"],
+            "openmls": [], "openmls_traits": mls, "openmls_basic_credential": mls,
+            "openmls_rust_crypto": mls, "openmls_memory_storage": [], "openmls_serialization_helpers": [],
+        }
+        ids = {name: f"SPDXRef-Package-{index}" for index, name in enumerate(features)}
+        packages = []
+        for name, selected in features.items():
+            package = {"name": name, "SPDXID": ids[name], "versionInfo": self.version,
+                       "comment": "Cargo features: " + json.dumps(sorted(selected))}
+            if name.startswith("openmls"):
+                package["sourceInfo"] = f"Cargo source: git+https://github.com/openmls/openmls?rev={revision}#{revision}"
+            packages.append(package)
+        links = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
+                  "relatedSpdxElement": ids[root]}]
+        for name, children in build_evidence.PRODUCTION_LINKS.items():
+            links.extend({"spdxElementId": ids[name], "relationshipType": "DEPENDS_ON",
+                          "relatedSpdxElement": ids[child]} for child in sorted(children))
+        return {
+            "spdxVersion": "SPDX-2.3", "name": f"{root}-{self.version}",
+            "documentNamespace": f"https://spdx.mitosu.io/{root}/{self.version}/{self.source}",
+            "SPDXID": "SPDXRef-DOCUMENT", "documentDescribes": [ids[root]],
+            "packages": packages, "relationships": links,
+        }
+
+    def reject_inventory(self, inventory):
+        entry = next(item for item in self.responses[self.artifacts]["artifacts"]
+                     if item["name"] == build_evidence.SBOM)
+        self.write_zip(entry, {f"{build_evidence.PACKAGE}.spdx.json": json.dumps(inventory)})
+        with self.assertRaisesRegex(build_evidence.EvidenceError, "SBOM"):
+            self.evidence()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_rejects_unmanaged_features_for_each_required_component(self):
+        for index, package in enumerate(self.inventory()["packages"]):
+            for feature in json.loads(package["comment"].removeprefix("Cargo features: ")):
+                with self.subTest(package=package["name"], feature=feature):
+                    inventory = self.inventory()
+                    item = inventory["packages"][index]
+                    selected = json.loads(item["comment"].removeprefix("Cargo features: "))
+                    selected.remove(feature)
+                    item["comment"] = "Cargo features: " + json.dumps(selected)
+                    self.reject_inventory(inventory)
+
+    def test_rejects_wrong_provider_even_with_correct_feature_names(self):
+        for index, package in enumerate(self.inventory()["packages"]):
+            if package["name"].startswith("openmls"):
+                with self.subTest(package=package["name"]):
+                    inventory = self.inventory()
+                    inventory["packages"][index]["sourceInfo"] = package["sourceInfo"].split("#")[0] + "#" + "0" * 40
+                    self.reject_inventory(inventory)
+
+    def test_rejects_feature_text_in_place_of_a_distinct_set(self):
+        for value in (None, "managed-release", "Cargo features: [", "Cargo features: {}",
+                      'Cargo features: ["x","x"]', "Cargo features: [[]]"):
+            with self.subTest(comment=value):
+                inventory = self.inventory()
+                inventory["packages"][0]["comment"] = value
+                self.reject_inventory(inventory)
+
+    def test_rejects_an_unbound_root_and_duplicate_or_missing_packages(self):
+        for mutate in (
+            lambda d: d.pop("packages"),
+            lambda d: d["packages"].pop(),
+            lambda d: d["packages"][0].update(versionInfo="0.0.0"),
+            lambda d: d["documentDescribes"].clear(),
+            lambda d: d["packages"].append(dict(d["packages"][0], SPDXID="SPDXRef-Package-999")),
+            lambda d: d["packages"][1].update(SPDXID=d["packages"][0]["SPDXID"]),
+            lambda d: d["relationships"].pop(0),
+            lambda d: d["relationships"].append(d["relationships"][0]),
+        ):
+            inventory = self.inventory()
+            mutate(inventory)
+            self.reject_inventory(inventory)
+
+    def test_rejects_provider_used_only_for_tests_or_builds(self):
+        for role in ("DEV_DEPENDENCY_OF", "BUILD_DEPENDENCY_OF"):
+            inventory = self.inventory()
+            ids = {p["name"]: p["SPDXID"] for p in inventory["packages"]}
+            link = next(r for r in inventory["relationships"] if r["spdxElementId"] == ids["fssync"]
+                        and r["relatedSpdxElement"] == ids["openmls_rust_crypto"])
+            link.update(spdxElementId=ids["openmls_rust_crypto"], relatedSpdxElement=ids["fssync"],
+                        relationshipType=role)
+            self.reject_inventory(inventory)
 
     def write_zip(self, entry, files):
         path = self.downloads / f"{entry['id']}.zip"
