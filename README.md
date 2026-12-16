@@ -180,9 +180,14 @@ Each approved run is a successful first dispatch on `main`. The
 reviewed test workflow publishes `clean-install-<target>` artifacts,
 each containing one `receipt.json`. Download the ZIPs into the private
 download directory as `<artifact-id>.zip`. A receipt has
-`schema` set to `io.mitosu.clean-install-evidence/v3`, plus `run_id`,
+`schema` set to `io.mitosu.clean-install-evidence/v4`, plus `run_id`,
 `target`, `version`, `release_url`, `manifest_sha512`, `bootstrap_sha512`,
-and `checks`. The verifier requires `clean_install`, `scope_identity`,
+`bundle_key_sha512`, `bundle_signature_sha512` and `checks`. Each receipt
+must match the SHA-512 of the approved ML-DSA-87 DER public key and
+the exact detached signature verified by the controller. The version 5
+private evidence records those hashes. Renew the clean-machine evidence
+if the key or signature changes, even when the installer bytes stay the same.
+The verifier requires `clean_install`, `scope_identity`,
 `initial_heartbeat`, `heartbeat_after_reboot`, and `post_quantum_ssh`
 to be true. It requires receipts for macOS and Linux and checks the
 ZIPs against GitHub's recorded digests.
@@ -194,8 +199,10 @@ reviewed predecessor before signing, including on first issuance. It
 rechecks the approved snapshot and stores the detached approval before
 returning it. A retry for the reviewed predecessor returns the stored
 bytes. A changed predecessor requires a fresh reviewed authorization.
-Pass the resulting JSON to the origin publisher. The origin compares
-the predecessor under the promotion lock before changing the channel.
+Pass the resulting JSON to the origin publisher. Use the version 2
+promotion tool on both ends. It binds the release key and signature
+hashes to the approval and verifies the bundle independently. The origin
+checks the release and predecessor under the lock before changing the channel.
 
 ## Local checks
 

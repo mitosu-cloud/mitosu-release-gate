@@ -21,8 +21,8 @@ from .request import RequestError, canonical_json, stable_predecessor, validate_
 from .review import _get, _id, _object
 
 
-RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v3"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v4"
+RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v4"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v5"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot", "post_quantum_ssh"}
 RECEIPT_PREFIX = "clean-install-"
 TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
@@ -200,6 +200,8 @@ class PromotionEvidenceVerifier:
                         "schema": RECEIPT_SCHEMA, "run_id": run_id, "target": target, "version": version,
                         "release_url": f"https://install.mitosu.io/releases/{version}",
                         "manifest_sha512": manifest_sha512, "bootstrap_sha512": bootstrap_sha512,
+                        "bundle_key_sha512": release["bundle-public.der"],
+                        "bundle_signature_sha512": release["bundle.ml-dsa-87.sig"],
                     }
                     receipt_records.append(self._stage_receipt(record, expected))
                     targets.add(target)
@@ -302,6 +304,8 @@ def issue_committed_promotion(
             command = [
                 sys.executable, "-B", signer, "sign", "--version", approved["version"],
                 "--manifest", snapshot / "manifest.tsv", "--bootstrap", snapshot / "bootstrap",
+                "--bundle-public-key", snapshot / "bundle-public.der",
+                "--bundle-signature", snapshot / "bundle.ml-dsa-87.sig",
                 "--public-key", public_key, "--private-key", private_key,
                 "--previous-generation", str(previous_generation),
             ]

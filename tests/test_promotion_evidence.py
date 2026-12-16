@@ -109,6 +109,8 @@ if args.print_bootstrap_sha512:
             receipt = {"schema": evidence.RECEIPT_SCHEMA, "run_id": run_id, "target": platform,
                        "version": self.version, "release_url": f"https://install.mitosu.io/releases/{self.version}",
                        "manifest_sha512": self.facts["manifest_sha512"], "bootstrap_sha512": bootstrap.hexdigest(),
+                       "bundle_key_sha512": hashlib.sha512(self.public.read_bytes()).hexdigest(),
+                       "bundle_signature_sha512": hashlib.sha512(self.proof.read_bytes()).hexdigest(),
                        "checks": {name: True for name in evidence.REQUIRED_CHECKS}}
             self.write_receipt(entry, receipt)
             self.responses[f"{url}/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [entry]}
@@ -157,7 +159,7 @@ if args.print_bootstrap_sha512:
 
     def test_committed_evidence_requires_the_current_schema(self):
         previous = json.loads(self.verify())
-        previous["schema"] = "io.mitosu.private-promotion-evidence/v3"
+        previous["schema"] = "io.mitosu.private-promotion-evidence/v4"
         contents = request.canonical_json(previous)
         saved = self.snapshot / "evidence.json"
         saved.chmod(0o600)
@@ -215,7 +217,9 @@ if args.print_bootstrap_sha512:
             {"checks": initial["checks"] | {"heartbeat_after_reboot": False}},
             {"checks": initial["checks"] | {"post_quantum_ssh": False}},
             {"checks": {key: value for key, value in initial["checks"].items() if key != "post_quantum_ssh"}},
-            {"schema": "io.mitosu.clean-install-evidence/v2"},
+            {"schema": "io.mitosu.clean-install-evidence/v3"},
+            {"bundle_key_sha512": "e" * 128},
+            {"bundle_signature_sha512": "f" * 128},
             {"bootstrap_sha512": "d" * 128},
             {"release_url": "https://fixture.invalid/releases/1.2.3"},
         ):
@@ -224,6 +228,35 @@ if args.print_bootstrap_sha512:
                 with self.assertRaisesRegex(evidence.EvidenceError, "all required checks"):
                     self.verify()
                 self.assertFalse(self.snapshot.exists())
+
+    def test_both_platforms_must_identify_the_exact_release_proof(self):
+        for run_id in self.facts["e2e_run_ids"]:
+            entry, = self.catalog(run_id)
+            with ZipFile(self.downloads / f"{entry['id']}.zip") as archive:
+                original = json.loads(archive.read("receipt.json"))
+            for field in ("bundle_key_sha512", "bundle_signature_sha512"):
+                with self.subTest(run_id=run_id, field=field):
+                    self.write_receipt(entry, {k: v for k, v in original.items() if k != field})
+                    with self.assertRaisesRegex(evidence.EvidenceError, "all required checks"):
+                        self.verify()
+                    self.assertFalse(self.snapshot.exists())
+            self.write_receipt(entry, original)
+
+    def test_valid_reissued_proof_requires_new_clean_machine_receipts(self):
+        original = self.proof.read_bytes()
+        self.sign_bundle()
+        self.assertNotEqual(original, self.proof.read_bytes())
+        with self.assertRaisesRegex(evidence.EvidenceError, "all required checks"):
+            self.verify()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_another_valid_signer_cannot_reuse_the_same_clean_machine_receipts(self):
+        self.private, self.public = self.promotion_private, self.promotion_public
+        self.sign_bundle()
+        self.verifier = replace(self.verifier, release=replace(self.bundle, approved_public_key=self.public))
+        with self.assertRaisesRegex(evidence.EvidenceError, "all required checks"):
+            self.verify()
+        self.assertFalse(self.snapshot.exists())
 
     def authorize(self, connection):
         identity, accepted, token, _ = test_review.ReviewTests().fixtures("promotion")
@@ -296,12 +329,18 @@ if args.print_bootstrap_sha512:
                     }))
                 if mock_sign:
                     mock_sign.assert_called_once()
+                    command = mock_sign.call_args.args[0]
+                    self.assertEqual(command[command.index("--bundle-public-key") + 1],
+                                     self.snapshot / "bundle-public.der")
+                    self.assertEqual(command[command.index("--bundle-signature") + 1],
+                                     self.snapshot / "bundle.ml-dsa-87.sig")
         if configured:
             approval = self.root / "approval.json"
             approval.write_bytes(proof)
             subprocess.run(
                 [sys.executable, "-B", signer, "apply", "--stable-file", stable, "--version", self.version,
                  "--manifest", self.manifest, "--bootstrap", self.bootstrap, "--bundle-public-key", self.public,
+                 "--bundle-signature", self.proof,
                  "--public-key", self.promotion_public, "--approval", approval],
                 check=True, capture_output=True,
             )
