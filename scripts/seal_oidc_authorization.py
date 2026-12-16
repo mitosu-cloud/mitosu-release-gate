@@ -10,7 +10,6 @@ import hashlib
 import http.client
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -21,7 +20,8 @@ from typing import Any
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from release_gate.envelope import ENVELOPE_SCHEMA, MAX_REQUEST_BYTES, validate_cms_profile
+from release_gate.envelope import ENVELOPE_SCHEMA, MAX_REQUEST_BYTES
+from release_gate.recipient import encrypt as _encrypt, validate_certificate
 from release_gate.request import (
     AUDIENCE_PREFIX,
     SCHEMA as REQUEST_SCHEMA,
@@ -53,7 +53,7 @@ def _decode_payload_without_verification(token: str) -> dict[str, Any]:
 
 def _validate_request(
     request_path: Path, certificate_path: Path, audience: str
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, str, str]:
     request_bytes = request_path.read_bytes()
     if not request_bytes or len(request_bytes) > MAX_REQUEST_BYTES:
         raise RuntimeError("canonical request has an invalid size")
@@ -77,31 +77,7 @@ def _validate_request(
     certificate = certificate_path.read_bytes()
     if hashlib.sha512(certificate).hexdigest() != controller.get("certificate_sha512"):
         raise RuntimeError("controller certificate is not bound to the request")
-    return certificate, digest
-
-
-def _require_certificate_key(certificate_path: Path, algorithm: str) -> None:
-    public_key = subprocess.run(
-        ["openssl", "x509", "-in", str(certificate_path), "-pubkey", "-noout"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    if public_key.returncode != 0:
-        raise RuntimeError(f"certificate has no usable {algorithm} public key")
-    details = subprocess.run(
-        ["openssl", "pkey", "-pubin", "-pubcheck", "-text_pub", "-noout"],
-        input=public_key.stdout,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    expected = f"{algorithm} Public-Key:".encode("ascii")
-    if details.returncode != 0 or expected not in details.stdout.splitlines():
-        raise RuntimeError(f"certificate must contain an {algorithm} public key")
+    return certificate, digest, kind, controller.get("request_id")
 
 
 def _read_recipient_authority() -> bytes:
@@ -124,44 +100,6 @@ def _read_recipient_authority() -> bytes:
     ):
         raise RuntimeError("recipient authority must be a single PEM certificate")
     return certificate
-
-
-def _validate_certificate(certificate_path: Path, authority_path: Path) -> None:
-    _require_certificate_key(certificate_path, "ML-KEM-1024")
-    _require_certificate_key(authority_path, "ML-DSA-87")
-    verified = subprocess.run(
-        [
-            "openssl", "verify", "-trusted", str(authority_path),
-            "-verify_depth", "0", "-x509_strict", "-check_ss_sig",
-            str(certificate_path),
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    if verified.returncode != 0:
-        raise RuntimeError("controller certificate failed verification against the pinned authority")
-
-    result = subprocess.run(
-        [
-            "openssl",
-            "x509",
-            "-in",
-            str(certificate_path),
-            "-noout",
-            "-checkend",
-            "600",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    if result.returncode != 0:
-        raise RuntimeError("controller certificate is invalid or expires too soon")
 
 
 def _fetch_token(audience: str) -> str:
@@ -216,25 +154,6 @@ def _fetch_token(audience: str) -> str:
     return token
 
 
-def _encrypt(plaintext: bytes, recipient: Path) -> bytes:
-    result = subprocess.run(
-        [
-            "openssl", "cms", "-encrypt", "-binary", "-aes-256-gcm",
-            "-outform", "DER", "-aes256-wrap", "-recip", str(recipient),
-            "-recip_kdf", "HKDF-SHA256",
-        ],
-        input=plaintext,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=15,
-    )
-    if result.returncode != 0 or not result.stdout:
-        raise RuntimeError("OpenSSL failed to encrypt with the required CMS recipient profile")
-    validate_cms_profile(result.stdout)
-    return result.stdout
-
-
 def _seal(
     token: str,
     digest: str,
@@ -268,7 +187,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     arguments = parser.parse_args()
 
-    certificate, digest = _validate_request(
+    certificate, digest, kind, request_id = _validate_request(
         arguments.request, arguments.certificate, arguments.audience
     )
     # Validate and encrypt to the exact bytes authenticated by the request.
@@ -277,7 +196,7 @@ def main() -> None:
         authority = Path(directory) / "authority.pem"
         recipient.write_bytes(certificate)
         authority.write_bytes(_read_recipient_authority())
-        _validate_certificate(recipient, authority)
+        validate_certificate(recipient, authority, kind, request_id)
         # Some providers support ML-KEM keys without CMS KEMRecipientInfo.
         _encrypt(b"CMS recipient preflight", recipient)
         token = _fetch_token(arguments.audience)

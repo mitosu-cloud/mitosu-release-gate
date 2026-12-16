@@ -14,8 +14,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from release_gate import controller, promotion_evidence as evidence, request
-from release_gate.review import ReviewedApproval
-import test_review
+from approval_fixture import approval
 
 
 class PromotionEvidenceTests(unittest.TestCase):
@@ -259,26 +258,9 @@ if args.print_bootstrap_sha512:
         self.assertFalse(self.snapshot.exists())
 
     def authorize(self, connection):
-        identity, accepted, token, _ = test_review.ReviewTests().fixtures("promotion")
-        public = json.loads(accepted)
-        public["promotion"] = self.facts
-        accepted = request.canonical_json(public)
-        identity = replace(identity, request_sha512=hashlib.sha512(accepted).hexdigest())
-        with connection:
-            controller.initialize_controller(connection)
-            controller.register_pending(connection, controller.PendingOperation(
-                identity.request_id, identity.kind, identity.run_id, public["gate"]["workflow_sha"],
-                b"fixture", request.canonical_json(self.facts),
-            ))
-        with patch.object(controller, "unseal_for_pending_request"), \
-                patch.object(controller, "verify_oidc", return_value=identity), \
-                patch.object(controller, "verify_live_review", return_value=ReviewedApproval(identity, 1, 2)), \
+        with approval(self, connection, "promotion", self.facts) as (_, inputs), \
                 patch.object(evidence, "_get", side_effect=self.api):
-            return controller.authorize_pending(
-                connection, request_id=identity.request_id, request_bytes=accepted, ciphertext=b"sealed",
-                recipient_certificate=b"fixture", recipient_key=self.private,
-                gate_read_token=token, verify_private_evidence=self.verifier,
-            )
+            return controller.authorize_pending(connection, **inputs, verify_private_evidence=self.verifier)
 
     def test_controller_commits_after_successful_promotion_evidence(self):
         with closing(sqlite3.connect(self.root / "controller.sqlite")) as connection:

@@ -68,7 +68,40 @@ stops on redirects before sealing an authorization.
 
 Set `MITOSU_RELEASE_RECIPIENT_CA_B64` on each protected approval environment to the unwrapped Base64 encoding of its independently approved ML-DSA-87 CA certificate in PEM format. Keep the corresponding signing key under private controller custody. Create the CA with `CA:true,pathlen:0`, certificate-signing key usage and a subject key identifier. Issue each short-lived ML-KEM-1024 recipient certificate directly from that CA with `CA:false`, `keyEncipherment` and an authority key identifier. The runner verifies the chain, validity and key algorithms before it requests a GitHub token. The dispatch input supplies only the recipient certificate.
 
-Use a supported OpenSSL release with ML-KEM-1024 and CMS KEMRecipientInfo support on the approval and CI runners and on the private controller. The runner and CI need the `openssl cms -recip_kdf` option to select HKDF-SHA256 explicitly. Before requesting a token, the workflow encrypts a public test message and checks its DER profile. It checks the actual envelope again before uploading. The interoperability tests exercise the executable named `openssl` on `PATH`. Generate a new ML-KEM-1024 key for each pending operation on the controller. Issue its X.509 recipient certificate using a separate signing key. The request binds the exact PEM certificate to the controller UUID and the OIDC audience.
+### Prepare a one-time recipient on the private controller
+
+Use a supported OpenSSL with CMS KEMRecipientInfo and `-recip_kdf`
+on the controller, approval and CI runners. OpenSSL added that option
+in [3.6](https://docs.openssl.org/3.6/man1/openssl-cms/#history).
+Use the same reviewed executable on `PATH` for preparation and decryption.
+
+Keep the ML-DSA-87 issuer key in private controller storage outside the
+checkout. Provision an owner-only directory for pending requests. Use
+the independently approved issuer certificate that matches the protected
+environment pin. Run this command on the private controller only.
+
+```sh
+python3 -m release_gate.issue_recipient release \
+  --store "$PENDING" --authority "$ISSUER_CERT" --authority-key "$ISSUER_KEY"
+```
+
+For stable promotion, replace `release` with `promotion`. The command
+prints a JSON object containing only `controller_request_id` and
+`controller_certificate_b64`. Pass those public fields to the matching
+workflow with the approved operation facts. Keep the new directory
+`$PENDING/<request-id>` private. It contains `recipient.pem` for registration
+and `recipient.key` for local decryption. Use the exact PEM bytes for
+`PendingOperation.certificate`. Discard the one-time key after the approval
+commits or the request is abandoned. Start a fresh request on expiry.
+
+The issuer generates a new ML-KEM-1024 key, puts the UUID in the certificate
+serial and signs the operation kind in the subject. It verifies the chain,
+usage and one-day lifetime and tests a CMS round trip before emitting the
+public fields. The approval runner verifies the same bindings and requires
+ten minutes of remaining validity. It checks the DER profile before requesting
+a token and again before uploading the encrypted approval.
+
+### Record the private operation
 
 Initialize the private SQLite database with
 `release_gate.controller.initialize_controller`. Use `register_pending`

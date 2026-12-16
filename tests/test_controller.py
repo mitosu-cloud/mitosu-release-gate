@@ -7,15 +7,12 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from threading import Barrier
-import time
 import unittest
 from unittest.mock import Mock, patch
 
-from release_gate import controller, ledger, oidc, request, review
-from scripts import seal_oidc_authorization as sealer
-import test_oidc
+from release_gate import controller, ledger, request, review
+from approval_fixture import approval
 import test_review
-import test_sealing
 
 
 class ControllerTests(unittest.TestCase):
@@ -66,35 +63,17 @@ class ControllerTests(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def test_both_operations_commit_after_real_crypto_and_review_validation(self):
-        signer = test_oidc.VerificationTests()
-        signer.setUpClass()
-        self.addCleanup(signer.doClassCleanups)
-        keys = test_sealing.SealingTests()
-        keys.setUp()
-        self.addCleanup(keys.doCleanups)
         for kind in ("release", "promotion"):
-            with self.subTest(kind=kind):
-                certificate, key = keys.recipient("ML-KEM-1024")
-                database, operation, identity, inputs, responses = self.pending(kind, certificate.read_bytes())
-                digest = hashlib.sha512(inputs["request_bytes"]).hexdigest()
-                _, claims = signer.fixtures(kind)
-                claims.update({
-                    "aud": request.request_audience(kind, digest),
-                    "exp": int(time.time()) + 90, "iat": int(time.time()), "nbf": int(time.time()),
-                    "jti": identity.jti, "run_id": str(operation.gate_run_id), "run_attempt": "1",
-                })
-                ciphertext = sealer._encrypt(request.canonical_json({
-                    "oidc_token": signer.sign(claims), "request_sha512": digest, "schema": sealer.ENVELOPE_SCHEMA,
-                }), certificate)
-                inputs.update(ciphertext=ciphertext, recipient_key=key)
+            database = self.root / f"{kind}.sqlite"
+            with self.subTest(kind=kind), closing(sqlite3.connect(database)) as connection, \
+                    approval(self, connection, kind) as (operation, inputs):
                 verify = Mock(return_value=b"private evidence")
-                with patch.object(oidc, "_fetch_jwks", return_value=[signer.jwk]), \
-                        patch.object(review, "_get", side_effect=lambda path, *_: responses[path]):
-                    committed = self.consume(database, inputs, verify)
-                    with self.assertRaisesRegex(controller.ControllerError, "already authorized"):
-                        self.consume(database, inputs, verify)
+                committed = self.consume(database, inputs, verify)
+                with self.assertRaisesRegex(controller.ControllerError, "already authorized"):
+                    self.consume(database, inputs, verify)
                 verify.assert_called_once_with(kind, operation.facts)
                 self.assertEqual(committed.review.identity.request_id, operation.request_id)
+                digest = hashlib.sha512(inputs["request_bytes"]).hexdigest()
                 self.assertEqual(committed.review.identity.request_sha512, digest)
                 self.assertEqual(self.state(database), (hashlib.sha512(b"private evidence").hexdigest(), 1))
 

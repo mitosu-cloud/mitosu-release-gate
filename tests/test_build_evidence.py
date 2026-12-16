@@ -1,7 +1,6 @@
 import base64
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -12,8 +11,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from release_gate import build_evidence, controller, request
-from release_gate.review import ReviewedApproval
-import test_review
+from approval_fixture import approval
 
 
 class BuildEvidenceTests(unittest.TestCase):
@@ -265,32 +263,16 @@ class BuildEvidenceTests(unittest.TestCase):
         self.assertFalse(self.snapshot.exists())
 
     def test_controller_commits_the_verified_build_and_refuses_promotion(self):
-        identity, accepted, token, _ = test_review.ReviewTests().fixtures("release")
-        public = json.loads(accepted)
-        self.assertEqual(public["release"], self.approved)
-        operation = controller.PendingOperation(
-            identity.request_id, identity.kind, identity.run_id, public["gate"]["workflow_sha"],
-            b"fixture", request.canonical_json(self.approved),
-        )
-        with closing(sqlite3.connect(self.root / "controller.sqlite")) as connection:
-            with connection:
-                controller.initialize_controller(connection)
-                controller.register_pending(connection, operation)
+        with closing(sqlite3.connect(self.root / "controller.sqlite")) as connection, \
+                approval(self, connection, "release", self.approved) as (operation, inputs):
             staged = self.root / "signing-inputs"
             with self.assertRaisesRegex(build_evidence.EvidenceError, "No committed approval"):
                 build_evidence.stage_committed_release(
                     connection, request_id=operation.request_id, snapshot=self.snapshot, destination=staged,
                 )
             self.assertFalse(staged.exists())
-            with patch.object(controller, "unseal_for_pending_request"), \
-                    patch.object(controller, "verify_oidc", return_value=replace(identity, jti="verified")), \
-                    patch.object(controller, "verify_live_review", return_value=ReviewedApproval(identity, 1, 2)), \
-                    patch.object(build_evidence, "_get", side_effect=self.api):
-                committed = controller.authorize_pending(
-                    connection, request_id=operation.request_id, request_bytes=accepted, ciphertext=b"sealed",
-                    recipient_certificate=operation.certificate, recipient_key=self.root / "private.pem",
-                    gate_read_token=token, verify_private_evidence=self.verify,
-                )
+            with patch.object(build_evidence, "_get", side_effect=self.api):
+                committed = controller.authorize_pending(connection, **inputs, verify_private_evidence=self.verify)
             receipt = (self.snapshot / "evidence.json").read_bytes()
             self.assertEqual(committed.evidence_sha512, hashlib.sha512(receipt).hexdigest())
             paths = build_evidence.recheck_snapshot(self.snapshot, committed.evidence_sha512)

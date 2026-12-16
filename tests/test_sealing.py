@@ -109,7 +109,8 @@ class SealingTests(unittest.TestCase):
 
     def recipient(
         self, algorithm: str, authority: Path | None = None, issuer: Path | None = None,
-        reuse_key: Path | None = None,
+        reuse_key: Path | None = None, *, kind: str = "release", days: int = 1,
+        usage: str = "keyEncipherment",
     ) -> tuple[Path, Path]:
         directory = Path(tempfile.mkdtemp(dir=self.directory))
         key = directory / "private.pem"
@@ -118,7 +119,7 @@ class SealingTests(unittest.TestCase):
         extensions = directory / "extensions.cnf"
         extensions.write_text(
             "basicConstraints=critical,CA:false\n"
-            "keyUsage=critical,keyEncipherment\n"
+            f"keyUsage=critical,{usage}\n"
             "authorityKeyIdentifier=keyid:always\n",
             encoding="ascii",
         )
@@ -129,18 +130,21 @@ class SealingTests(unittest.TestCase):
         else:
             openssl("genpkey", "-algorithm", algorithm, "-out", key)
         openssl("pkey", "-in", key, "-pubout", "-out", public)
-        openssl("x509", "-new", "-force_pubkey", public, "-subj", "/CN=Controller",
+        openssl("x509", "-new", "-force_pubkey", public, "-subj", f"/CN=Mitosu {kind}",
                 "-CA", authority or self.authority, "-CAkey", issuer or self.issuer,
                 "-set_serial", str(uuid.uuid4().int), "-extfile", extensions,
-                "-days", "1", "-out", certificate)
+                "-days", str(days), "-out", certificate)
         return certificate, key
 
-    def bundle(self, kind: str, certificate: Path) -> tuple[Path, str]:
+    def bundle(self, kind: str, certificate: Path, *, request_id: str | None = None) -> tuple[Path, str]:
+        if request_id is None:
+            serial = openssl("x509", "-in", certificate, "-noout", "-serial").stdout.strip()
+            request_id = str(uuid.UUID(int=int(serial.split(b"=")[1], 16)))
         bundle = self.directory / str(uuid.uuid4())
         output = self.directory / "output.txt"
         arguments = [
             "request", kind, "--version", "1.0.0",
-            "--controller-request-id", str(uuid.uuid4()),
+            "--controller-request-id", request_id,
             "--controller-certificate-b64", base64.b64encode(certificate.read_bytes()).decode(),
             "--output", str(bundle),
         ]
@@ -187,10 +191,10 @@ class SealingTests(unittest.TestCase):
 
     def test_release_and_promotion_envelopes(self) -> None:
         token = "header.disposable-payload.signature"
-        certificate, key = self.recipient("ML-KEM-1024")
         _, other_key = self.recipient("ML-KEM-1024")
         for kind in ("release", "promotion"):
             with self.subTest(kind=kind):
+                certificate, key = self.recipient("ML-KEM-1024", kind=kind)
                 bundle, audience = self.bundle(kind, certificate)
                 with patch.object(sealer, "_fetch_token", return_value=token) as mint:
                     ciphertext = self.seal(bundle, audience)
@@ -317,7 +321,7 @@ class SealingTests(unittest.TestCase):
                 arguments = ["-aes-128-gcm" if value == "-aes-256-gcm" else value for value in arguments]
             return spawn(arguments, **options)
 
-        with patch.object(sealer.subprocess, "run", side_effect=use_other_cipher), \
+        with patch.object(subprocess, "run", side_effect=use_other_cipher), \
                 patch.object(sealer, "_fetch_token") as mint:
             with self.assertRaisesRegex(receiver.EnvelopeError, "AES-256-GCM"):
                 self.seal(bundle, audience)

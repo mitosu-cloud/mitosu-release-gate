@@ -14,11 +14,11 @@ from release_gate.oidc import VerifiedOidc
 
 
 class ReviewTests(unittest.TestCase):
-    def fixtures(self, kind):
+    def fixtures(self, kind, *, request_id=None):
         policy = json.loads(review.POLICY.read_bytes())
         rule = policy["authorizations"][kind]
         token = "fixture"
-        request_id = str(uuid.uuid4())
+        request_id = request_id or str(uuid.uuid4())
         actor_id = int(policy["allowed_actor_ids"][0])
         reviewer_id = int(policy["allowed_reviewer_ids"][0])
         environment_id = rule["environment_id"]

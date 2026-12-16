@@ -29,13 +29,16 @@ single-use authorization names the exact private inputs and evidence it sees.
 
 ## Authorization protocol
 
-1. The controller records a pending operation, generates a UUIDv4 plus a
-   one-time ML-KEM-1024 recipient key and certificate, and keeps the key
-   private. The gate uses CMS KEMRecipientInfo with HKDF-SHA256 and AES-256 key
+1. The controller generates a UUIDv4 and a one-time ML-KEM-1024 key.
+   Its private ML-DSA-87 authority signs a certificate for the exact UUID
+   and operation kind with a maximum lifetime of one day. The controller
+   tests the recipient locally and keeps the decryption key private. The gate uses CMS KEMRecipientInfo with HKDF-SHA256 and AES-256 key
    wrap. CMS AuthEnvelopedData protects the payload with AES-256-GCM so public
    storage cannot read or undetectably alter the authorization envelope.
 2. The workflow inputs include the operation facts, UUID, and base64 public
-   certificate. GitHub's protected environment pauses before runner allocation.
+   certificate. The controller records that certificate, the facts and the
+   dispatch run ID before accepting an approval. GitHub's protected environment
+   pauses before runner allocation.
 3. After review, the runner creates canonical request bytes. The request binds
    the operation facts, GitHub run identity, controller UUID, and certificate
    SHA-512.
