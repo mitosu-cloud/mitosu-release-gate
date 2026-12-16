@@ -105,11 +105,15 @@ if args.print_bootstrap_sha512:
                 "id": run_id, "head_repository_id": self.repo_id, "repository_id": self.repo_id,
                 "head_branch": "main", "head_sha": self.revision,
             }}
+            stages = ["clean", "install", "initial_heartbeat", "reboot", "heartbeat_after_reboot"]
+            if platform in evidence.APPLE_TARGETS:
+                stages.append("package")
             receipt = {"schema": evidence.RECEIPT_SCHEMA, "run_id": run_id, "target": platform,
                        "version": self.version, "release_url": f"https://install.mitosu.io/releases/{self.version}",
                        "manifest_sha512": self.facts["manifest_sha512"], "bootstrap_sha512": bootstrap.hexdigest(),
                        "bundle_key_sha512": hashlib.sha512(self.public.read_bytes()).hexdigest(),
                        "bundle_signature_sha512": hashlib.sha512(self.proof.read_bytes()).hexdigest(),
+                       "ssh": {stage: evidence.SSH_PROFILE for stage in stages},
                        "checks": {name: True for name in evidence.REQUIRED_CHECKS}}
             self.write_receipt(entry, receipt)
             self.responses[f"{url}/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [entry]}
@@ -144,6 +148,7 @@ if args.print_bootstrap_sha512:
         receipt = self.verify()
         result = json.loads(receipt)
         self.assertEqual(result["promotion"], self.facts)
+        self.assertEqual(result["ssh_profile"], evidence.SSH_PROFILE)
         self.assertEqual({record["run_id"] for record in result["receipts"]}, {456, 789})
         self.assertEqual((self.snapshot / "evidence.json").read_bytes(), receipt)
         digest = hashlib.sha512(receipt).hexdigest()
@@ -158,7 +163,7 @@ if args.print_bootstrap_sha512:
 
     def test_committed_evidence_requires_the_current_schema(self):
         previous = json.loads(self.verify())
-        previous["schema"] = "io.mitosu.private-promotion-evidence/v4"
+        previous["schema"] = "io.mitosu.private-promotion-evidence/v5"
         contents = request.canonical_json(previous)
         saved = self.snapshot / "evidence.json"
         saved.chmod(0o600)
@@ -216,7 +221,7 @@ if args.print_bootstrap_sha512:
             {"checks": initial["checks"] | {"heartbeat_after_reboot": False}},
             {"checks": initial["checks"] | {"post_quantum_ssh": False}},
             {"checks": {key: value for key, value in initial["checks"].items() if key != "post_quantum_ssh"}},
-            {"schema": "io.mitosu.clean-install-evidence/v3"},
+            {"schema": "io.mitosu.clean-install-evidence/v4"},
             {"bundle_key_sha512": "e" * 128},
             {"bundle_signature_sha512": "f" * 128},
             {"bootstrap_sha512": "d" * 128},
@@ -227,6 +232,25 @@ if args.print_bootstrap_sha512:
                 with self.assertRaisesRegex(evidence.EvidenceError, "all required checks"):
                     self.verify()
                 self.assertFalse(self.snapshot.exists())
+
+    def test_verifies_every_transport_on_each_platform(self):
+        for run_id in self.facts["e2e_run_ids"]:
+            entry, = self.catalog(run_id)
+            with ZipFile(self.downloads / f"{entry['id']}.zip") as archive:
+                original = json.loads(archive.read("receipt.json"))
+            transport = original["ssh"]
+            cases = [{"ssh": {}}, {"ssh": transport | {"unexpected": evidence.SSH_PROFILE}}]
+            for stage in transport:
+                cases.append({"ssh": {k: v for k, v in transport.items() if k != stage}})
+            for field in evidence.SSH_PROFILE:
+                changed = evidence.SSH_PROFILE | {field: "classical"}
+                cases.append({"ssh": transport | {"heartbeat_after_reboot": changed}})
+            for case in cases:
+                self.write_receipt(entry, original | case)
+                with self.assertRaisesRegex(evidence.EvidenceError, "all required checks"):
+                    self.verify()
+                self.assertFalse(self.snapshot.exists())
+            self.write_receipt(entry, original)
 
     def test_both_platforms_must_identify_the_exact_release_proof(self):
         for run_id in self.facts["e2e_run_ids"]:

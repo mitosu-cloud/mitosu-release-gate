@@ -213,17 +213,26 @@ Each approved run is a successful first dispatch on `main`. The
 reviewed test workflow publishes `clean-install-<target>` artifacts,
 each containing one `receipt.json`. Download the ZIPs into the private
 download directory as `<artifact-id>.zip`. A receipt has
-`schema` set to `io.mitosu.clean-install-evidence/v4`, plus `run_id`,
+`schema` set to `io.mitosu.clean-install-evidence/v5`, plus `run_id`,
 `target`, `version`, `release_url`, `manifest_sha512`, `bootstrap_sha512`,
-`bundle_key_sha512`, `bundle_signature_sha512` and `checks`. Each receipt
+`bundle_key_sha512`, `bundle_signature_sha512`, `ssh` and `checks`. Each receipt
 must match the SHA-512 of the approved ML-DSA-87 DER public key and
-the exact detached signature verified by the controller. The version 5
-private evidence records those hashes. Renew the clean-machine evidence
+the exact detached signature verified by the controller. The version 6
+private evidence records those hashes and the verified SSH profile. Renew the clean-machine evidence
 if the key or signature changes, even when the installer bytes stay the same.
 The verifier requires `clean_install`, `scope_identity`,
 `initial_heartbeat`, `heartbeat_after_reboot`, and `post_quantum_ssh`
 to be true. It requires receipts for macOS and Linux and checks the
 ZIPs against GitHub's recorded digests.
+
+Each receipt must include the observed SSH negotiation for `clean`,
+`install`, `initial_heartbeat`, `reboot` and `heartbeat_after_reboot`.
+macOS receipts also require `package`. All stages must show
+`mlkem768x25519-sha256` key exchange, `ssh-mldsa44-ed25519` host
+and login signatures and `aes256-gcm@openssh.com` in both directions.
+The controller checks the complete set before committing approval and
+rechecks the profile when issuing a promotion. Pin the matching test
+workflow revision and obtain new receipts before promotion.
 
 Call `issue_committed_promotion` after the controller commits the
 review and its evidence digest. Reinspect the stable state and supply it

@@ -21,8 +21,15 @@ from .request import RequestError, canonical_json, stable_predecessor, validate_
 from .review import _get, _id, _object
 
 
-RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v4"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v5"
+SSH_PROFILE = {
+    "kex": "mlkem768x25519-sha256",
+    "host_key": "ssh-mldsa44-ed25519",
+    "login_signature": "ssh-mldsa44-ed25519",
+    "client_to_server": "aes256-gcm@openssh.com",
+    "server_to_client": "aes256-gcm@openssh.com",
+}
+RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v5"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v6"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot", "post_quantum_ssh"}
 RECEIPT_PREFIX = "clean-install-"
 TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
@@ -153,7 +160,12 @@ class PromotionEvidenceVerifier:
                 raise EvidenceError("Expected one regular clean-machine receipt")
             receipt = _json_object(archive.read(entries[0]))
         checks = _object(receipt.get("checks"))
-        if (set(receipt) != {*expected, "checks"} or any(receipt.get(key) != value for key, value in expected.items())
+        stages = {"clean", "install", "initial_heartbeat", "reboot", "heartbeat_after_reboot"}
+        if expected["target"] in APPLE_TARGETS:
+            stages.add("package")
+        if (set(receipt) != {*expected, "checks", "ssh"}
+                or receipt["ssh"] != {stage: SSH_PROFILE for stage in stages}
+                or any(receipt.get(key) != value for key, value in expected.items())
                 or type(receipt["run_id"]) is not int or checks.keys() != REQUIRED_CHECKS
                 or any(value is not True for value in checks.values())):
             raise EvidenceError("A clean-machine receipt does not prove the approved release and all required checks")
@@ -212,6 +224,7 @@ class PromotionEvidenceVerifier:
                 raise EvidenceError("Promotion requires verified clean-machine receipts for macOS and Linux")
             receipt = canonical_json({
                 "schema": EVIDENCE_SCHEMA, "promotion": approved, "release_sha512": release,
+                "ssh_profile": SSH_PROFILE,
                 "repository": self.repository, "repository_id": self.repository_id, "workflow_id": self.workflow_id,
                 "workflow_sha": self.workflow_sha, "receipts": receipt_records,
             })
@@ -229,7 +242,7 @@ def _committed_evidence(snapshot, committed_sha512):
     if hashlib.sha512(evidence).hexdigest() != committed_sha512:
         raise EvidenceError("The promotion evidence differs from the committed approval")
     receipt = _json_object(evidence)
-    if receipt.get("schema") != EVIDENCE_SCHEMA:
+    if receipt.get("schema") != EVIDENCE_SCHEMA or receipt.get("ssh_profile") != SSH_PROFILE:
         raise EvidenceError("The committed evidence is not a promotion receipt")
     approved = _object(receipt.get("promotion"))
     try:
