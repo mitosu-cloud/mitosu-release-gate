@@ -28,6 +28,7 @@ from release_gate.request import (
     WORKFLOW_REFS,
     canonical_json,
     request_audience,
+    validate_release_facts,
 )
 
 ISSUER = "https://token.actions.githubusercontent.com"
@@ -73,6 +74,12 @@ def _validate_request(
     digest = hashlib.sha512(request_bytes).hexdigest()
     if audience != request_audience(kind, digest):
         raise RuntimeError("OIDC audience is not bound to the request")
+
+    if kind == "release":
+        try:
+            validate_release_facts(request.get("release"))
+        except ValueError as error:
+            raise RuntimeError(f"Invalid release facts: {error}") from error
 
     certificate = certificate_path.read_bytes()
     if hashlib.sha512(certificate).hexdigest() != controller.get("certificate_sha512"):

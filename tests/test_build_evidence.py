@@ -29,7 +29,7 @@ class BuildEvidenceTests(unittest.TestCase):
         )
         self.approved = {
             "source_repository": request.SOURCE_REPOSITORY, "source_sha": self.source,
-            "version": self.version, "build_run_id": self.run_id,
+            "version": self.version, "build_run_id": self.run_id, "trust_sha512": "9" * 128,
         }
         self.base = f"/repos/{request.SOURCE_REPOSITORY}"
         self.run = f"{self.base}/actions/runs/{self.run_id}"
@@ -178,6 +178,16 @@ class BuildEvidenceTests(unittest.TestCase):
         with patch.object(build_evidence, "_get", side_effect=self.api):
             return self.verify("release", request.canonical_json(self.approved))
 
+    def test_missing_or_malformed_trust_is_rejected_before_download(self):
+        without = self.approved.copy()
+        without.pop("trust_sha512")
+        with patch.object(build_evidence, "_get") as download:
+            for facts in (without, self.approved | {"trust_sha512": "a" * 64}):
+                with self.assertRaisesRegex(build_evidence.EvidenceError, "release build facts"):
+                    self.verify("release", request.canonical_json(facts))
+            download.assert_not_called()
+        self.assertFalse(self.snapshot.exists())
+
     def test_binds_the_complete_verified_snapshot_and_records_both_hashes(self):
         receipt = self.evidence()
         document = json.loads(receipt)
@@ -312,6 +322,12 @@ class BuildEvidenceTests(unittest.TestCase):
         invalid_receipt = request.canonical_json(invalid)
         receipt_file = self.snapshot / "evidence.json"
         receipt_file.chmod(0o600)
+        previous = json.loads(receipt)
+        previous["release"].pop("trust_sha512")
+        stale = request.canonical_json(previous)
+        receipt_file.write_bytes(stale)
+        with self.assertRaisesRegex(build_evidence.EvidenceError, "release build facts"):
+            build_evidence.recheck_snapshot(self.snapshot, hashlib.sha512(stale).hexdigest())
         receipt_file.write_bytes(invalid_receipt)
         with self.assertRaisesRegex(build_evidence.EvidenceError, "invalid archive metadata"):
             build_evidence.recheck_snapshot(self.snapshot, hashlib.sha512(invalid_receipt).hexdigest())

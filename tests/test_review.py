@@ -14,7 +14,7 @@ from release_gate.oidc import VerifiedOidc
 
 
 class ReviewTests(unittest.TestCase):
-    def fixtures(self, kind, *, request_id=None):
+    def fixtures(self, kind, *, request_id=None, trust_sha512="d" * 128):
         policy = json.loads(review.POLICY.read_bytes())
         rule = policy["authorizations"][kind]
         token = "fixture"
@@ -39,7 +39,9 @@ class ReviewTests(unittest.TestCase):
         common = dict(version=version, controller_request_id=request_id, controller_certificate=b"fixture",
                       environment=context, now=datetime.now(timezone.utc))
         if kind == "release":
-            approved = request.build_release_request(**common, source_sha="b" * 40, build_run_id="456")
+            approved = request.build_release_request(
+                **common, source_sha="b" * 40, build_run_id="456", trust_sha512=trust_sha512,
+            )
         else:
             approved = request.build_promotion_request(
                 **common, manifest_sha512="c" * 128, bootstrap_sha512="d" * 128,

@@ -149,7 +149,7 @@ class SealingTests(unittest.TestCase):
             "--output", str(bundle),
         ]
         if kind == "release":
-            arguments += ["--source-sha", "a" * 40, "--build-run-id", "11"]
+            arguments += ["--source-sha", "a" * 40, "--build-run-id", "11", "--trust-sha512", "d" * 128]
         else:
             arguments += ["--manifest-sha512", "b" * 128, "--bootstrap-sha512", "c" * 128,
                           "--previous-generation", "8", "--previous-bootstrap-sha512", "d" * 128,
@@ -365,6 +365,18 @@ class SealingTests(unittest.TestCase):
                 mint.assert_not_called()
             self.assertEqual(encrypt.call_count, 1)
         self.assertFalse((bundle / "authorization.cms").exists())
+
+    def test_missing_trust_digest_stops_before_minting(self):
+        certificate, _ = self.recipient("ML-KEM-1024")
+        bundle, _ = self.bundle("release", certificate)
+        path = bundle / "request.json"
+        original = json.loads(path.read_bytes())
+        original["release"].pop("trust_sha512")
+        path.write_bytes(request.canonical_json(original))
+        with patch.object(sealer, "_fetch_token") as mint:
+            with self.assertRaisesRegex(RuntimeError, "Invalid release facts"):
+                self.seal(bundle, request.request_audience("release", request.request_digest(original)))
+            mint.assert_not_called()
 
     def test_rejects_previous_request_bindings_before_minting(self) -> None:
         certificate, _ = self.recipient("ML-KEM-1024")

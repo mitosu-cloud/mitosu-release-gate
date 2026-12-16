@@ -16,7 +16,7 @@ from urllib.parse import quote
 from zipfile import ZipFile
 
 from .oidc import SHA40, _json_object
-from .request import SOURCE_REPOSITORY, _sha, _version, canonical_json
+from .request import SOURCE_REPOSITORY, RequestError, canonical_json, validate_release_facts
 from .review import _get, _id, _object
 
 
@@ -139,13 +139,12 @@ def _verify_managed_profile(sbom, version):
 
 def _release_facts(facts):
     approved = _json_object(facts)
-    if (set(approved) != {"source_repository", "source_sha", "version", "build_run_id"}
-            or approved["source_repository"] != SOURCE_REPOSITORY or canonical_json(approved) != facts
-            or type(approved["build_run_id"]) is not int or approved["build_run_id"] <= 0
-            or not isinstance(approved["source_sha"], str) or not isinstance(approved["version"], str)):
+    if canonical_json(approved) != facts:
         raise EvidenceError("Invalid registered release build facts")
-    _sha(approved["source_sha"], "release source")
-    _version(approved["version"])
+    try:
+        validate_release_facts(approved)
+    except RequestError as error:
+        raise EvidenceError(f"Invalid registered release build facts: {error}") from error
     return approved
 
 
@@ -336,6 +335,7 @@ def _committed_receipt(snapshot, committed_sha512):
     artifacts = _object(document.get("artifacts"))
     if document.get("schema") != "io.mitosu.private-build-evidence/v1" or artifacts.keys() != MEMBERS.keys():
         raise EvidenceError("The committed receipt is missing the release archives")
+    _release_facts(canonical_json(_object(document.get("release"))))
     identifiers = set()
     for record in artifacts.values():
         record = _object(record)

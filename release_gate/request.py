@@ -114,6 +114,18 @@ def _sha512(value: str, label: str) -> str:
     return value
 
 
+def validate_release_facts(facts: Mapping[str, Any]) -> None:
+    if (not isinstance(facts, Mapping)
+            or set(facts) != {"source_repository", "source_sha", "version", "build_run_id", "trust_sha512"}
+            or facts["source_repository"] != SOURCE_REPOSITORY
+            or type(facts["build_run_id"]) is not int or facts["build_run_id"] <= 0
+            or not isinstance(facts["source_sha"], str) or not isinstance(facts["version"], str)):
+        raise RequestError("invalid release build facts")
+    _sha(facts["source_sha"], "release source")
+    _version(facts["version"])
+    _sha512(facts["trust_sha512"], "release trust digest")
+
+
 def stable_predecessor(generation: int, digest: str | None) -> tuple[int, str | None]:
     if (type(generation) is not int or not 0 <= generation < 2**63 - 1
             or (generation != 0 and digest is None)):
@@ -254,6 +266,7 @@ def build_release_request(
     version: str,
     source_sha: str,
     build_run_id: str,
+    trust_sha512: str,
     controller_request_id: str,
     controller_certificate: bytes,
     environment: Mapping[str, str],
@@ -269,9 +282,11 @@ def build_release_request(
     request["release"] = {
         "build_run_id": _positive_integer(build_run_id, "private build run ID"),
         "source_repository": SOURCE_REPOSITORY,
-        "source_sha": _sha(source_sha, "source SHA"),
-        "version": _version(version),
+        "source_sha": source_sha,
+        "version": version,
+        "trust_sha512": trust_sha512,
     }
+    validate_release_facts(request["release"])
     return request
 
 
@@ -355,6 +370,7 @@ def main() -> None:
     release.add_argument("--version", required=True)
     release.add_argument("--source-sha", required=True)
     release.add_argument("--build-run-id", required=True)
+    release.add_argument("--trust-sha512", required=True)
     release.add_argument("--controller-request-id", required=True)
     release.add_argument("--controller-certificate-b64", required=True)
     release.add_argument("--output", type=Path, required=True)
@@ -378,6 +394,7 @@ def main() -> None:
             version=arguments.version,
             source_sha=arguments.source_sha,
             build_run_id=arguments.build_run_id,
+            trust_sha512=arguments.trust_sha512,
             controller_request_id=arguments.controller_request_id,
             controller_certificate=certificate,
             environment=os.environ,

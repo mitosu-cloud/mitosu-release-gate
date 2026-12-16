@@ -73,6 +73,11 @@ def check_approval_workflow(name: str, environment: str, text: str) -> None:
         "authorization/authorization.cms",
         "retention-days: 1",
     )
+    if name == "authorize-release.yml":
+        required += (
+            "MITOSU_TRUST_SHA512: ${{ inputs.trust_sha512 }}",
+            '--trust-sha512 "$MITOSU_TRUST_SHA512"',
+        )
     for value in required:
         if value not in text:
             fail(f"{name} is missing required boundary: {value}")

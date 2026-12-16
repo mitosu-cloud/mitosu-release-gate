@@ -22,7 +22,10 @@ def approval(case, connection, kind, facts=None):
         keys.setUp()
         signer.setUpClass()
         recipient = issue_recipient(kind, store=case.root, authority=keys.authority, authority_key=keys.issuer)
-        identity, accepted, token, responses = test_review.ReviewTests().fixtures(kind, request_id=recipient.request_id)
+        options = {"request_id": recipient.request_id}
+        if kind == "release" and facts is not None:
+            options["trust_sha512"] = facts["trust_sha512"]
+        identity, accepted, token, responses = test_review.ReviewTests().fixtures(kind, **options)
         public = json.loads(accepted)
         if facts is not None:
             case.assertEqual(public[kind]["version"], facts["version"])

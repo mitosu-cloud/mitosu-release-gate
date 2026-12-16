@@ -96,15 +96,33 @@ class ControllerTests(unittest.TestCase):
     def test_rejects_mismatched_inputs_before_unsealing(self):
         database, _, _, inputs, _ = self.pending()
         raw = json.loads(inputs["request_bytes"])
+        wrong_trust = raw | {"release": raw["release"] | {"trust_sha512": "c" * 128}}
         wrong_version = raw | {"release": raw["release"] | {"version": "2.0.0"}}
         second_attempt = raw | {"gate": raw["gate"] | {"run_attempt": 2}}
         wrong_run = raw | {"gate": raw["gate"] | {"run_id": 321}}
         with patch.object(controller, "unseal_for_pending_request") as unseal:
-            for changed in (wrong_version, second_attempt, wrong_run):
+            for changed in (wrong_trust, wrong_version, second_attempt, wrong_run):
                 with self.assertRaisesRegex(controller.ControllerError, "differs from the private dispatch"):
                     self.consume(database, inputs | {"request_bytes": request.canonical_json(changed)}, Mock())
             with self.assertRaisesRegex(controller.ControllerError, "differs from the registered certificate"):
                 self.consume(database, inputs | {"recipient_certificate": b"other"}, Mock())
+            unseal.assert_not_called()
+        self.assertEqual(self.state(database), (None, 0))
+
+    def test_unbound_private_release_cannot_be_registered_or_consumed(self):
+        database, operation, _, inputs, _ = self.pending()
+        old = json.loads(operation.facts)
+        old.pop("trust_sha512")
+        missing = request.canonical_json(old)
+        with closing(sqlite3.connect(database)) as connection, connection:
+            with self.assertRaisesRegex(controller.ControllerError, "Invalid private release"):
+                controller.register_pending(connection, replace(operation, facts=missing))
+            connection.execute("UPDATE pending_release_operations SET facts = ? WHERE request_id = ?",
+                               (missing, operation.request_id))
+        supplied = json.loads(inputs["request_bytes"]) | {"release": old}
+        with patch.object(controller, "unseal_for_pending_request") as unseal:
+            with self.assertRaisesRegex(controller.ControllerError, "Invalid private release"):
+                self.consume(database, inputs | {"request_bytes": request.canonical_json(supplied)}, Mock())
             unseal.assert_not_called()
         self.assertEqual(self.state(database), (None, 0))
 

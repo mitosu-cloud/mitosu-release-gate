@@ -12,7 +12,7 @@ import uuid
 from .envelope import MAX_REQUEST_BYTES, unseal_for_pending_request
 from .ledger import consume_oidc, initialize_ledger
 from .oidc import SHA40, _json_object, verify_oidc
-from .request import RequestError, canonical_json, validate_promotion_facts
+from .request import RequestError, canonical_json, validate_promotion_facts, validate_release_facts
 from .review import ReviewedApproval, verify_live_review
 
 
@@ -76,8 +76,14 @@ def register_pending(connection: sqlite3.Connection, operation: PendingOperation
             or not isinstance(operation.certificate, bytes) or not 1 <= len(operation.certificate) <= 16_384
             or not isinstance(operation.facts, bytes) or not 1 <= len(operation.facts) <= MAX_REQUEST_BYTES):
         raise ControllerError("Invalid private operation")
-    if canonical_json(_json_object(operation.facts)) != operation.facts:
+    facts = _json_object(operation.facts)
+    if canonical_json(facts) != operation.facts:
         raise ControllerError("Private operation facts must use canonical JSON")
+    if operation.kind == "release":
+        try:
+            validate_release_facts(facts)
+        except RequestError as error:
+            raise ControllerError(f"Invalid private release: {error}") from error
     try:
         connection.execute("""
             INSERT INTO pending_release_operations
@@ -131,11 +137,13 @@ def authorize_pending(
             or type(gate.get("run_attempt")) is not int or gate["run_attempt"] != 1
             or not isinstance(supplied_facts, dict) or canonical_json(supplied_facts) != facts):
         raise ControllerError("The public request differs from the private dispatch")
-    if kind == "promotion":
-        try:
+    try:
+        if kind == "release":
+            validate_release_facts(supplied_facts)
+        else:
             validate_promotion_facts(supplied_facts)
-        except RequestError as error:
-            raise ControllerError(f"Invalid private promotion: {error}") from error
+    except RequestError as error:
+        raise ControllerError(f"Invalid private {kind}: {error}") from error
 
     envelope = unseal_for_pending_request(
         ciphertext, accepted_request=request_bytes, pending_request_id=request_id, pending_kind=kind,

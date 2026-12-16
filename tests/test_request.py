@@ -54,11 +54,18 @@ class RequestTests(unittest.TestCase):
             version="0.1.0",
             source_sha="b" * 40,
             build_run_id="987654321",
+            trust_sha512="d" * 128,
             controller_request_id=CONTROLLER_REQUEST_ID,
             controller_certificate=CERTIFICATE,
             environment=github_environment("release"),
             now=NOW,
         )
+
+    def test_release_trust_changes_the_reviewed_audience(self):
+        original = self.release_request()
+        rotated = original | {"release": original["release"] | {"trust_sha512": "e" * 128}}
+        self.assertNotEqual(request_audience("release", request_digest(original)),
+                            request_audience("release", request_digest(rotated)))
 
     def test_release_request_binds_private_and_controller_facts(self) -> None:
         request = self.release_request()
@@ -75,6 +82,7 @@ class RequestTests(unittest.TestCase):
             request["release"],
             {
                 "build_run_id": 987654321,
+                "trust_sha512": "d" * 128,
                 "source_repository": "mitosu-cloud/mitosuagent",
                 "source_sha": "b" * 40,
                 "version": "0.1.0",
@@ -110,6 +118,7 @@ class RequestTests(unittest.TestCase):
                         version="0.1.0",
                         source_sha="b" * 40,
                         build_run_id="1",
+                        trust_sha512="d" * 128,
                         controller_request_id=CONTROLLER_REQUEST_ID,
                         controller_certificate=CERTIFICATE,
                         environment=environment,
@@ -126,12 +135,17 @@ class RequestTests(unittest.TestCase):
             {"build_run_id": "0"},
             {"build_run_id": "not-an-id"},
             {"build_run_id": "01"},
+            {"trust_sha512": None},
+            {"trust_sha512": "d" * 127},
+            {"trust_sha512": "D" * 128},
+            {"trust_sha512": "d" * 128 + "\n"},
             {"controller_request_id": "not-a-uuid"},
         )
         defaults = {
             "version": "0.1.0",
             "source_sha": "b" * 40,
             "build_run_id": "1",
+            "trust_sha512": "d" * 128,
             "controller_request_id": CONTROLLER_REQUEST_ID,
             "controller_certificate": CERTIFICATE,
             "environment": github_environment("release"),

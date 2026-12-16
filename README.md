@@ -14,7 +14,7 @@ and independently verifies every private release fact before it may act.
 
 1. Private CI builds and tests an exact private-source commit.
 2. An operator dispatches `Authorize release` with the version, source commit,
-   and private build run ID.
+   private build run ID, release trust digest and one-time recipient details.
 3. GitHub pauses at the protected `agent-release-approve` environment.
 4. The private controller supplies a one-time UUID and an ML-KEM-1024 recipient certificate.
    After review, an isolated self-hosted approval runner creates the canonical
@@ -109,8 +109,18 @@ inside a transaction to record the independently selected workflow
 revision, canonical operation facts, dispatched run ID and the one-time
 recipient certificate. Commit that record before retrieving the approval.
 The facts are the canonical JSON bytes of the operation object, such as
-the source revision, build run and version for a release. The private
-controller obtains them from its own dispatch record.
+the source repository, revision, build run, version and `trust_sha512` for a
+release. The private controller obtains them from its own dispatch record.
+
+Before dispatch, use the private release tooling to hash the reviewed
+service URLs, CA bundles, admission keys, runtime keys and release public
+key. Compare the 128 lowercase hexadecimal digits with the independently
+recorded digest during review. Supply only this digest to the workflow for
+the trust profile. The profile and signing material stay on private hosts.
+The digest is part of the approved request, the pending operation and the
+verified build receipt. Private assembly must match it before signing.
+Changing any input requires a new review with a fresh request ID and
+recipient. Earlier approvals without a digest cannot authorize a release.
 
 Request v2 and sealed approval v3 both require SHA-512 request bindings.
 Use a fresh private database for this protocol version. Initialization

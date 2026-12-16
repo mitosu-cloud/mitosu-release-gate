@@ -61,7 +61,9 @@ class VerificationTests(unittest.TestCase):
         common = dict(version="1.0.0", controller_request_id=str(uuid.uuid4()),
                       controller_certificate=b"fixture", environment=context, now=NOW)
         if kind == "release":
-            approved = request.build_release_request(**common, source_sha="b" * 40, build_run_id="789")
+            approved = request.build_release_request(
+                **common, source_sha="b" * 40, build_run_id="789", trust_sha512="d" * 128,
+            )
         else:
             approved = request.build_promotion_request(
                 **common, manifest_sha512="c" * 128, bootstrap_sha512="d" * 128,
