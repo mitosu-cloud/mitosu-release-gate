@@ -225,17 +225,24 @@ Each approved run is a successful first dispatch on `main`. The
 reviewed test workflow publishes `clean-install-<target>` artifacts,
 each containing one `receipt.json`. Download the ZIPs into the private
 download directory as `<artifact-id>.zip`. A receipt has
-`schema` set to `io.mitosu.clean-install-evidence/v5`, plus `run_id`,
+`schema` set to `io.mitosu.clean-install-evidence/v6`, plus `run_id`,
 `target`, `version`, `release_url`, `manifest_sha512`, `bootstrap_sha512`,
-`bundle_key_sha512`, `bundle_signature_sha512`, `ssh` and `checks`. Each receipt
+`bundle_key_sha512`, `bundle_signature_sha512`, `ssh`, `coordinator_tls` and `checks`. Each receipt
 must match the SHA-512 of the approved ML-DSA-87 DER public key and
-the exact detached signature verified by the controller. The version 6
-private evidence records those hashes and the verified SSH profile. Renew the clean-machine evidence
+the exact detached signature verified by the controller. The version 7
+private evidence records those hashes, the SSH profile and both TLS observations. Renew the clean-machine evidence
 if the key or signature changes, even when the installer bytes stay the same.
 The verifier requires `clean_install`, `scope_identity`,
-`initial_heartbeat`, `heartbeat_after_reboot`, and `post_quantum_ssh`
+`initial_heartbeat`, `heartbeat_after_reboot`, `post_quantum_ssh` and
+`post_quantum_coordinator_tls`
 to be true. It requires receipts for macOS and Linux and checks the
 ZIPs against GitHub's recorded digests.
+
+Each `coordinator_tls` record contains `initial_heartbeat` and
+`heartbeat_after_reboot`. Both require full TLS 1.3 handshakes with
+X25519MLKEM768, AES-256-GCM and ML-DSA-87. The controller requires a
+distinct SHA-256 digest of the RFC 9266 channel binding for every boot
+across all machines and rechecks the observations before signing.
 
 Each receipt must include the observed SSH negotiation for `clean`,
 `install`, `initial_heartbeat`, `reboot` and `heartbeat_after_reboot`.

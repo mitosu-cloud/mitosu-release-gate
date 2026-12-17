@@ -108,12 +108,19 @@ if args.print_bootstrap_sha512:
             stages = ["clean", "install", "initial_heartbeat", "reboot", "heartbeat_after_reboot"]
             if platform in evidence.APPLE_TARGETS:
                 stages.append("package")
+            tls = {"protocol": "TLSv1_3", "group": "X25519MLKEM768", "cipher": "TLS13_AES_256_GCM_SHA384",
+                   "signer": "ML_DSA_87", "handshake": "Full"}
             receipt = {"schema": evidence.RECEIPT_SCHEMA, "run_id": run_id, "target": platform,
                        "version": self.version, "release_url": f"https://install.mitosu.io/releases/{self.version}",
                        "manifest_sha512": self.facts["manifest_sha512"], "bootstrap_sha512": bootstrap.hexdigest(),
                        "bundle_key_sha512": hashlib.sha512(self.public.read_bytes()).hexdigest(),
                        "bundle_signature_sha512": hashlib.sha512(self.proof.read_bytes()).hexdigest(),
                        "ssh": {stage: evidence.SSH_PROFILE for stage in stages},
+                       "coordinator_tls": {
+                           "initial_heartbeat": tls | {"channel_sha256": f"{index:064x}"},
+                           "heartbeat_after_reboot": tls | {"channel_sha256": f"{index + 2:064x}",
+                                                          "handshake": "FullWithHelloRetryRequest"},
+                       },
                        "checks": {name: True for name in evidence.REQUIRED_CHECKS}}
             self.write_receipt(entry, receipt)
             self.responses[f"{url}/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [entry]}
@@ -163,7 +170,7 @@ if args.print_bootstrap_sha512:
 
     def test_committed_evidence_requires_the_current_schema(self):
         previous = json.loads(self.verify())
-        previous["schema"] = "io.mitosu.private-promotion-evidence/v5"
+        previous["schema"] = "io.mitosu.private-promotion-evidence/v6"
         contents = request.canonical_json(previous)
         saved = self.snapshot / "evidence.json"
         saved.chmod(0o600)
@@ -221,7 +228,9 @@ if args.print_bootstrap_sha512:
             {"checks": initial["checks"] | {"heartbeat_after_reboot": False}},
             {"checks": initial["checks"] | {"post_quantum_ssh": False}},
             {"checks": {key: value for key, value in initial["checks"].items() if key != "post_quantum_ssh"}},
-            {"schema": "io.mitosu.clean-install-evidence/v4"},
+            {"schema": "io.mitosu.clean-install-evidence/v5"},
+            {"checks": initial["checks"] | {"post_quantum_coordinator_tls": False}},
+            {"checks": {k: v for k, v in initial["checks"].items() if k != "post_quantum_coordinator_tls"}},
             {"bundle_key_sha512": "e" * 128},
             {"bundle_signature_sha512": "f" * 128},
             {"bootstrap_sha512": "d" * 128},
@@ -251,6 +260,42 @@ if args.print_bootstrap_sha512:
                     self.verify()
                 self.assertFalse(self.snapshot.exists())
             self.write_receipt(entry, original)
+
+    def test_rejects_missing_weak_and_repeated_heartbeat_channels(self):
+        for run_id in self.facts["e2e_run_ids"]:
+            entry, = self.catalog(run_id)
+            with ZipFile(self.downloads / f"{entry['id']}.zip") as archive:
+                original = json.loads(archive.read("receipt.json"))
+            stages = original["coordinator_tls"]
+            cases = [None, {}, stages | {"unexpected": {}}]
+            for stage, tls in stages.items():
+                cases.append({k: v for k, v in stages.items() if k != stage})
+                cases.extend(stages | {stage: tls | {key: "invalid"}} for key in tls)
+                cases.extend(stages | {stage: change} for change in (
+                    None, tls | {"handshake": "Resumed"}, tls | {"channel_sha256": False},
+                    tls | {"channel_sha256": "0" * 64}, tls | {"extra": 1},
+                ))
+            cases.append(stages | {"heartbeat_after_reboot": stages["initial_heartbeat"]})
+            for value in cases:
+                self.write_receipt(entry, original | {"coordinator_tls": value})
+                with self.subTest(run=run_id, value=value), self.assertRaisesRegex(
+                        evidence.EvidenceError, "coordinator heartbeat"):
+                    self.verify()
+                self.assertFalse(self.snapshot.exists())
+            self.write_receipt(entry, original)
+
+    def test_rechecks_unique_tls_channels_across_targets_on_issuance(self):
+        committed = json.loads(self.verify())
+        first, second = committed["receipts"]
+        second["coordinator_tls"]["initial_heartbeat"] = first["coordinator_tls"]["heartbeat_after_reboot"]
+        with self.assertRaisesRegex(evidence.EvidenceError, "repeated"):
+            evidence._check_heartbeat_channels(committed["receipts"])
+        contents = request.canonical_json(committed)
+        saved = self.snapshot / "evidence.json"
+        saved.chmod(0o600)
+        saved.write_bytes(contents)
+        with self.assertRaisesRegex(evidence.EvidenceError, "repeated"):
+            evidence.recheck_promotion(self.snapshot, hashlib.sha512(contents).hexdigest())
 
     def test_both_platforms_must_identify_the_exact_release_proof(self):
         for run_id in self.facts["e2e_run_ids"]:

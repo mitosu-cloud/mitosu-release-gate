@@ -28,9 +28,14 @@ SSH_PROFILE = {
     "client_to_server": "aes256-gcm@openssh.com",
     "server_to_client": "aes256-gcm@openssh.com",
 }
-RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v5"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v6"
-REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot", "post_quantum_ssh"}
+COORDINATOR_TLS = {
+    "protocol": "TLSv1_3", "group": "X25519MLKEM768", "cipher": "TLS13_AES_256_GCM_SHA384",
+    "signer": "ML_DSA_87",
+}
+RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v6"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v7"
+REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot",
+                   "post_quantum_ssh", "post_quantum_coordinator_tls"}
 RECEIPT_PREFIX = "clean-install-"
 TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
 MAX_RECEIPT_BYTES = 8192
@@ -50,6 +55,26 @@ CREATE TABLE IF NOT EXISTS issued_stable_promotions (
     approval BLOB NOT NULL
 ) WITHOUT ROWID
 """
+
+
+def _check_heartbeat_channels(records):
+    """Each enrolled machine must have a distinct full TLS session on each boot."""
+    seen = set()
+    if not isinstance(records, list) or not records:
+        raise EvidenceError("Missing coordinator heartbeat receipts")
+    for record in records:
+        stages = record.get("coordinator_tls") if isinstance(record, dict) else None
+        if not isinstance(stages, dict) or stages.keys() != {"initial_heartbeat", "heartbeat_after_reboot"}:
+            raise EvidenceError("Missing coordinator heartbeat TLS observations")
+        for tls in stages.values():
+            if (not isinstance(tls, dict) or tls.keys() != {*COORDINATOR_TLS, "handshake", "channel_sha256"}
+                    or any(tls[name] != value for name, value in COORDINATOR_TLS.items())
+                    or tls["handshake"] not in ("Full", "FullWithHelloRetryRequest")
+                    or not isinstance(tls["channel_sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", tls["channel_sha256"])
+                    or tls["channel_sha256"] == "0" * 64 or tls["channel_sha256"] in seen):
+                raise EvidenceError("Invalid or repeated coordinator heartbeat TLS channel")
+            seen.add(tls["channel_sha256"])
 
 
 def _read_file(path, limit):
@@ -163,14 +188,14 @@ class PromotionEvidenceVerifier:
         stages = {"clean", "install", "initial_heartbeat", "reboot", "heartbeat_after_reboot"}
         if expected["target"] in APPLE_TARGETS:
             stages.add("package")
-        if (set(receipt) != {*expected, "checks", "ssh"}
+        if (set(receipt) != {*expected, "checks", "ssh", "coordinator_tls"}
                 or receipt["ssh"] != {stage: SSH_PROFILE for stage in stages}
                 or any(receipt.get(key) != value for key, value in expected.items())
                 or type(receipt["run_id"]) is not int or checks.keys() != REQUIRED_CHECKS
                 or any(value is not True for value in checks.values())):
             raise EvidenceError("A clean-machine receipt does not prove the approved release and all required checks")
         return {"artifact_id": artifact_id, "sha256": sha256, "sha512": sha512, "target": expected["target"],
-                "run_id": expected["run_id"]}
+                "run_id": expected["run_id"], "coordinator_tls": receipt["coordinator_tls"]}
 
     def __call__(self, kind: str, facts: bytes) -> bytes:
         if kind != "promotion":
@@ -222,6 +247,7 @@ class PromotionEvidenceVerifier:
                     raise EvidenceError("A clean-machine artifact catalog changed during verification")
             if not targets.intersection(APPLE_TARGETS) or not targets.intersection(LINUX_TARGETS):
                 raise EvidenceError("Promotion requires verified clean-machine receipts for macOS and Linux")
+            _check_heartbeat_channels(receipt_records)
             receipt = canonical_json({
                 "schema": EVIDENCE_SCHEMA, "promotion": approved, "release_sha512": release,
                 "ssh_profile": SSH_PROFILE,
@@ -244,6 +270,7 @@ def _committed_evidence(snapshot, committed_sha512):
     receipt = _json_object(evidence)
     if receipt.get("schema") != EVIDENCE_SCHEMA or receipt.get("ssh_profile") != SSH_PROFILE:
         raise EvidenceError("The committed evidence is not a promotion receipt")
+    _check_heartbeat_channels(receipt.get("receipts"))
     approved = _object(receipt.get("promotion"))
     try:
         validate_promotion_facts(approved)
