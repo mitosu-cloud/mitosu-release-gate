@@ -76,7 +76,15 @@ class BuildEvidenceTests(unittest.TestCase):
                           "require-pq-admission", "require-pq-service-tls"],
             "coordinator-client": ["require-hybrid-coordinator", "transport-014"],
             "fssync": ["mls-durable", "mls-hybrid-preview"],
-            "hpke-rs": ["draft-ietf-hpke-pq"],
+            "hpke-rs": ["draft-ietf-hpke-pq", "libcrux"],
+            "hpke-rs-rust-crypto": ["experimental"], "ml-kem": [], "ml-dsa": [],
+            "hpke-rs-libcrux": ["draft-ietf-hpke-pq"], "libcrux-kem": [],
+            "libcrux-ml-kem": ["mlkem768", "mlkem1024"],
+            "mitosu-noise-hfs": [], "snow": ["hfs"],
+            "fssync-stream-provisioning": [], "fssync-relay-lib": [],
+            "fssync-service-identity": ["tls-verification"], "coordinator-device-proof": [],
+            "rustls": ["aws-lc-rs"], "rustls-webpki": ["aws-lc-rs"],
+            "aws-lc-rs": ["aws-lc-sys"], "aws-lc-sys": [],
             "openmls": [], "openmls_traits": mls, "openmls_basic_credential": mls,
             "openmls_rust_crypto": mls, "openmls_memory_storage": [], "openmls_serialization_helpers": [],
         }
@@ -149,6 +157,27 @@ class BuildEvidenceTests(unittest.TestCase):
             inventory = self.inventory()
             mutate(inventory)
             self.reject_inventory(inventory)
+
+    def test_requires_the_production_providers_even_when_all_packages_are_present(self):
+        for parent, child in (
+            ("openmls_basic_credential", "ml-dsa"), ("openmls_rust_crypto", "ml-dsa"),
+            ("openmls_rust_crypto", "hpke-rs-rust-crypto"), ("hpke-rs-rust-crypto", "ml-kem"),
+            ("fssync", "fssync-stream-provisioning"), ("fssync-stream-provisioning", "hpke-rs"),
+            ("hpke-rs", "hpke-rs-libcrux"), ("hpke-rs-libcrux", "libcrux-kem"),
+            ("libcrux-kem", "libcrux-ml-kem"), (build_evidence.PACKAGE, "mitosu-noise-hfs"),
+            ("mitosu-noise-hfs", "libcrux-ml-kem"), ("mitosu-noise-hfs", "snow"),
+            ("coordinator-client", "coordinator-device-proof"), ("coordinator-device-proof", "aws-lc-rs"),
+            ("fssync-relay-lib", "aws-lc-rs"), ("fssync-service-identity", "aws-lc-rs"),
+            ("rustls", "aws-lc-rs"), ("rustls-webpki", "aws-lc-rs"), ("aws-lc-rs", "aws-lc-sys"),
+        ):
+            with self.subTest(parent=parent, child=child):
+                inventory = self.inventory()
+                ids = {p["name"]: p["SPDXID"] for p in inventory["packages"]}
+                inventory["relationships"].remove({
+                    "spdxElementId": ids[parent], "relationshipType": "DEPENDS_ON",
+                    "relatedSpdxElement": ids[child],
+                })
+                self.reject_inventory(inventory)
 
     def test_rejects_provider_used_only_for_tests_or_builds(self):
         for role in ("DEV_DEPENDENCY_OF", "BUILD_DEPENDENCY_OF"):
