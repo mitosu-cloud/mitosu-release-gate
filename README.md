@@ -216,7 +216,7 @@ The bundle verifier must report the reviewed bootstrap SHA-512 after
 verifying the ML-DSA-87 signature. Inspect the current stable state on the
 trusted origin before dispatch.
 Register and dispatch the release version, both signed SHA-512 digests,
-the clean-install run IDs, and the current stable generation and bootstrap
+four to sixteen unique clean-install run IDs, and the current stable generation and bootstrap
 SHA-512. For an empty channel, use generation zero and an empty previous
 digest. The canonical request records the empty digest as JSON null.
 These facts are bound to the OIDC audience and the private pending operation.
@@ -235,8 +235,18 @@ if the key or signature changes, even when the installer bytes stay the same.
 The verifier requires `clean_install`, `scope_identity`,
 `initial_heartbeat`, `heartbeat_after_reboot`, `post_quantum_ssh` and
 `post_quantum_coordinator_tls`
-to be true. It requires receipts for macOS and Linux and checks the
-ZIPs against GitHub's recorded digests.
+to be true. Each approved run must supply exactly one clean-install
+receipt. The controller verifies the ZIP against the GitHub artifact
+digest and requires all four targets before committing the evidence.
+It rechecks target coverage and the approved run IDs before signing.
+
+| System | ARM64 | x86-64 |
+| --- | --- | --- |
+| macOS | `aarch64-apple-darwin` | `x86_64-apple-darwin` |
+| Linux | `aarch64-unknown-linux-musl` | `x86_64-unknown-linux-musl` |
+
+Each machine must pass installation, enrollment and the reboot check.
+Additional runs on one target cannot replace another target.
 
 Each `coordinator_tls` record contains `initial_heartbeat` and
 `heartbeat_after_reboot`. Both require full TLS 1.3 handshakes with

@@ -163,7 +163,7 @@ class RequestTests(unittest.TestCase):
             bootstrap_sha512="d" * 128,
             previous_generation=7,
             previous_bootstrap_sha512="e" * 128,
-            e2e_run_ids=["11", "12"],
+            e2e_run_ids=["11", "12", "13", "14"],
             controller_request_id=CONTROLLER_REQUEST_ID,
             controller_certificate=CERTIFICATE,
             environment=github_environment("promotion"),
@@ -172,10 +172,13 @@ class RequestTests(unittest.TestCase):
         return build_promotion_request(**(defaults | overrides))
 
     def test_promotion_requires_unique_e2e_evidence(self) -> None:
-        with self.assertRaises(RequestError):
-            self.promotion_request(e2e_run_ids=["11", "11"])
+        for ids in ([], ["11"], ["11", "12"], ["11", "12", "13"], ["11", "12", "13", "11"],
+                    [str(i) for i in range(1, 18)]):
+            with self.subTest(ids=ids), self.assertRaises(RequestError):
+                self.promotion_request(e2e_run_ids=ids)
         request = self.promotion_request()
-        self.assertEqual(request["promotion"]["e2e_run_ids"], [11, 12])
+        self.assertEqual(request["promotion"]["e2e_run_ids"], [11, 12, 13, 14])
+        self.promotion_request(e2e_run_ids=[str(i) for i in range(1, 17)])
 
     def test_promotion_audience_binds_bootstrap_and_previous_state(self) -> None:
         request = self.promotion_request()
@@ -185,6 +188,7 @@ class RequestTests(unittest.TestCase):
         audience = request_audience("promotion", request_digest(request))
         for change in (
             {"manifest_sha512": "a" * 128}, {"bootstrap_sha512": "b" * 128},
+            {"e2e_run_ids": ["11", "12", "13", "15"]},
             {"previous_generation": 8}, {"previous_bootstrap_sha512": "f" * 128},
         ):
             with self.subTest(change=change):

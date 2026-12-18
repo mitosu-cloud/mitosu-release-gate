@@ -25,7 +25,7 @@ on:
         required: false
         type: string
       e2e_run_ids:
-        description: Comma-separated successful clean-machine E2E run IDs
+        description: Four to sixteen successful run IDs covering ARM64 and x86-64 on macOS and Linux, comma-separated
         required: true
         type: string
       controller_request_id:

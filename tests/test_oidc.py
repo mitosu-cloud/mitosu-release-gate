@@ -67,7 +67,7 @@ class VerificationTests(unittest.TestCase):
         else:
             approved = request.build_promotion_request(
                 **common, manifest_sha512="c" * 128, bootstrap_sha512="d" * 128,
-                previous_generation=0, previous_bootstrap_sha512=None, e2e_run_ids=["789"],
+                previous_generation=0, previous_bootstrap_sha512=None, e2e_run_ids=["789", "790", "791", "792"],
             )
         accepted = request.canonical_json(approved)
         owner, repo = request.GATE_REPOSITORY.split("/")

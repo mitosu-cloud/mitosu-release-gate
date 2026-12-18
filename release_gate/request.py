@@ -34,6 +34,9 @@ WORKFLOW_REFS = {
 }
 AUDIENCE_PREFIX = "urn:mitosu:release-gate:v2"
 REQUEST_TTL = timedelta(minutes=8)
+LINUX_TARGETS = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
+APPLE_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+INSTALL_TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
 
 _SEMVER = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -145,10 +148,10 @@ def validate_promotion_facts(facts: Mapping[str, Any]) -> None:
     _sha512(facts["bootstrap_sha512"], "bootstrap digest")
     stable_predecessor(facts["previous_generation"], facts["previous_bootstrap_sha512"])
     run_ids = facts["e2e_run_ids"]
-    if (not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 16
+    if (not isinstance(run_ids, list) or not len(INSTALL_TARGETS) <= len(run_ids) <= 16
             or any(type(run_id) is not int or run_id <= 0 for run_id in run_ids)
             or len(run_ids) != len(set(run_ids))):
-        raise RequestError("promotion requires one to sixteen unique positive E2E run IDs")
+        raise RequestError("promotion requires four to sixteen unique positive E2E run IDs")
 
 
 def decode_controller_certificate(value: str) -> bytes:
@@ -303,8 +306,8 @@ def build_promotion_request(
     environment: Mapping[str, str],
     now: datetime,
 ) -> dict[str, Any]:
-    if not 1 <= len(e2e_run_ids) <= 16:
-        raise RequestError("promotion requires one to sixteen E2E run IDs")
+    if not len(INSTALL_TARGETS) <= len(e2e_run_ids) <= 16:
+        raise RequestError("promotion requires four to sixteen E2E run IDs")
     facts = {
         "version": version,
         "manifest_sha512": manifest_sha512,

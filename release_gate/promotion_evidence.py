@@ -15,9 +15,9 @@ import subprocess
 import sys
 from zipfile import ZipFile
 
-from .build_evidence import APPLE_TARGETS, LINUX_TARGETS, MAIN, EvidenceError, _archive_hashes, archive_record
+from .build_evidence import MAIN, EvidenceError, _archive_hashes, archive_record
 from .oidc import SHA40, _json_object
-from .request import RequestError, canonical_json, stable_predecessor, validate_promotion_facts
+from .request import APPLE_TARGETS, INSTALL_TARGETS, RequestError, canonical_json, stable_predecessor, validate_promotion_facts
 from .review import _get, _id, _object
 
 
@@ -37,7 +37,6 @@ EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v7"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot",
                    "post_quantum_ssh", "post_quantum_coordinator_tls"}
 RECEIPT_PREFIX = "clean-install-"
-TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
 MAX_RECEIPT_BYTES = 8192
 MAX_REVIEW_BYTES = 64 * 1024
 DER_KEY_BYTES = 2614
@@ -55,6 +54,28 @@ CREATE TABLE IF NOT EXISTS issued_stable_promotions (
     approval BLOB NOT NULL
 ) WITHOUT ROWID
 """
+
+
+def _check_installations(records, run_ids):
+    """Bind every reviewed dispatch to one clean install and require all release targets."""
+    if not isinstance(records, list) or len(records) != len(run_ids):
+        raise EvidenceError("Expected one clean-machine receipt per approved run")
+    remaining = set(run_ids)
+    targets = set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise EvidenceError("Invalid clean-machine receipt")
+        run_id, target = record.get("run_id"), record.get("target")
+        if type(run_id) is not int or run_id not in remaining:
+            raise EvidenceError("Unexpected or repeated clean-machine run")
+        if not isinstance(target, str) or target not in INSTALL_TARGETS:
+            raise EvidenceError("Unexpected clean-machine target")
+        remaining.remove(run_id)
+        targets.add(target)
+    missing = INSTALL_TARGETS - targets
+    if missing:
+        raise EvidenceError("Missing clean-machine targets: " + ", ".join(sorted(missing)))
+    _check_heartbeat_channels(records)
 
 
 def _check_heartbeat_channels(records):
@@ -159,11 +180,11 @@ class PromotionEvidenceVerifier:
             if not isinstance(name, str) or not name.startswith(RECEIPT_PREFIX):
                 continue
             target = name.removeprefix(RECEIPT_PREFIX)
-            if target not in TARGETS or target in receipts:
+            if target not in INSTALL_TARGETS or target in receipts:
                 raise EvidenceError("Unexpected or duplicate clean-machine target")
             receipts[target] = archive_record(entry, self.repository_id, run_id, self.workflow_sha)
-        if not receipts:
-            raise EvidenceError("An approved run has no clean-machine receipts")
+        if len(receipts) != 1:
+            raise EvidenceError("Expected one clean-machine receipt per approved run")
         return receipts
 
     def _stage_receipt(self, record, expected):
@@ -226,7 +247,6 @@ class PromotionEvidenceVerifier:
         try:
             release = self.release.stage(self.snapshot, version, manifest_sha512, bootstrap_sha512)
             receipt_records = []
-            targets = set()
             for run_id in approved["e2e_run_ids"]:
                 url = f"{base}/actions/runs/{run_id}"
                 self._verify_run(url, run_id)
@@ -241,13 +261,10 @@ class PromotionEvidenceVerifier:
                         "bundle_signature_sha512": release["bundle.ml-dsa-87.sig"],
                     }
                     receipt_records.append(self._stage_receipt(record, expected))
-                    targets.add(target)
                 self._verify_run(url, run_id)
                 if self._catalog(artifacts_url, run_id) != catalog:
                     raise EvidenceError("A clean-machine artifact catalog changed during verification")
-            if not targets.intersection(APPLE_TARGETS) or not targets.intersection(LINUX_TARGETS):
-                raise EvidenceError("Promotion requires verified clean-machine receipts for macOS and Linux")
-            _check_heartbeat_channels(receipt_records)
+            _check_installations(receipt_records, approved["e2e_run_ids"])
             receipt = canonical_json({
                 "schema": EVIDENCE_SCHEMA, "promotion": approved, "release_sha512": release,
                 "ssh_profile": SSH_PROFILE,
@@ -270,12 +287,12 @@ def _committed_evidence(snapshot, committed_sha512):
     receipt = _json_object(evidence)
     if receipt.get("schema") != EVIDENCE_SCHEMA or receipt.get("ssh_profile") != SSH_PROFILE:
         raise EvidenceError("The committed evidence is not a promotion receipt")
-    _check_heartbeat_channels(receipt.get("receipts"))
     approved = _object(receipt.get("promotion"))
     try:
         validate_promotion_facts(approved)
     except RequestError as error:
         raise EvidenceError(f"Invalid committed promotion facts: {error}") from error
+    _check_installations(receipt.get("receipts"), approved["e2e_run_ids"])
     release = _object(receipt.get("release_sha512"))
     if (release.get("manifest.tsv") != approved["manifest_sha512"]
             or release.get("bootstrap") != approved["bootstrap_sha512"]):

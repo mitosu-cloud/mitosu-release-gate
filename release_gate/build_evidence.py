@@ -16,7 +16,7 @@ from urllib.parse import quote
 from zipfile import ZipFile
 
 from .oidc import SHA40, _json_object
-from .request import SOURCE_REPOSITORY, RequestError, canonical_json, validate_release_facts
+from .request import APPLE_TARGETS, LINUX_TARGETS, SOURCE_REPOSITORY, RequestError, canonical_json, validate_release_facts
 from .review import _get, _id, _object
 
 
@@ -24,8 +24,6 @@ WORKFLOW_PATH = ".github/workflows/build.yml"
 MAIN = "main"
 PACKAGE = SOURCE_REPOSITORY.split("/")[-1]
 SBOM = f"{PACKAGE}-release-sbom"
-LINUX_TARGETS = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
-APPLE_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 MEMBERS = {
     **{f"{PACKAGE}-{target}": {PACKAGE, f"{PACKAGE}rcv"} for target in (*LINUX_TARGETS, *APPLE_TARGETS)},
     **{f"mitosu-runner-vm-init-{target}": {"mitosu-runner-vm-init"} for target in LINUX_TARGETS},

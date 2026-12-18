@@ -75,7 +75,7 @@ if args.print_bootstrap_sha512:
         bootstrap = hashlib.sha512(self.bootstrap.read_bytes())
         self.sign_bundle()
         self.facts = {
-            "version": self.version, "e2e_run_ids": [456, 789],
+            "version": self.version, "e2e_run_ids": [456, 789, 810, 811],
             "manifest_sha512": hashlib.sha512(self.manifest.read_bytes()).hexdigest(),
             "bootstrap_sha512": bootstrap.hexdigest(),
             "previous_generation": 0, "previous_bootstrap_sha512": None,
@@ -93,6 +93,7 @@ if args.print_bootstrap_sha512:
         self.responses = {self.base: repository}
         for index, (run_id, platform) in enumerate(zip(self.facts["e2e_run_ids"], (
             "aarch64-apple-darwin", "x86_64-unknown-linux-musl",
+            "x86_64-apple-darwin", "aarch64-unknown-linux-musl",
         ), strict=True), 1):
             url = f"{self.base}/actions/runs/{run_id}"
             self.responses[url] = {
@@ -118,7 +119,7 @@ if args.print_bootstrap_sha512:
                        "ssh": {stage: evidence.SSH_PROFILE for stage in stages},
                        "coordinator_tls": {
                            "initial_heartbeat": tls | {"channel_sha256": f"{index:064x}"},
-                           "heartbeat_after_reboot": tls | {"channel_sha256": f"{index + 2:064x}",
+                           "heartbeat_after_reboot": tls | {"channel_sha256": f"{index + 4:064x}",
                                                           "handshake": "FullWithHelloRetryRequest"},
                        },
                        "checks": {name: True for name in evidence.REQUIRED_CHECKS}}
@@ -151,12 +152,13 @@ if args.print_bootstrap_sha512:
         with patch.object(evidence, "_get", side_effect=self.api):
             return self.verifier("promotion", request.canonical_json(self.facts))
 
-    def test_binds_the_verified_bundle_and_both_platforms(self):
+    def test_binds_the_verified_bundle_and_all_four_targets(self):
         receipt = self.verify()
         result = json.loads(receipt)
         self.assertEqual(result["promotion"], self.facts)
         self.assertEqual(result["ssh_profile"], evidence.SSH_PROFILE)
-        self.assertEqual({record["run_id"] for record in result["receipts"]}, {456, 789})
+        self.assertCountEqual([record["run_id"] for record in result["receipts"]], [456, 789, 810, 811])
+        self.assertCountEqual([record["target"] for record in result["receipts"]], evidence.INSTALL_TARGETS)
         self.assertEqual((self.snapshot / "evidence.json").read_bytes(), receipt)
         digest = hashlib.sha512(receipt).hexdigest()
         version, manifest, bootstrap = evidence.recheck_promotion(self.snapshot, digest)
@@ -187,11 +189,57 @@ if args.print_bootstrap_sha512:
                     self.verify()
         self.assertFalse(self.snapshot.exists())
 
-    def test_requires_clean_machine_coverage_for_both_systems(self):
-        self.facts["e2e_run_ids"] = [456]
-        with self.assertRaisesRegex(evidence.EvidenceError, "macOS and Linux"):
+    def test_refuses_an_incomplete_request_before_download(self):
+        self.facts["e2e_run_ids"] = [456, 789]
+        with patch.object(evidence, "_get") as fetch, self.assertRaisesRegex(
+                evidence.EvidenceError, "four to sixteen"):
+            self.verifier("promotion", request.canonical_json(self.facts))
+        fetch.assert_not_called()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_a_second_machine_of_the_same_architecture_cannot_fill_a_gap(self):
+        for first, other in ((456, 810), (810, 456), (789, 811), (811, 789)):
+            entry, = self.catalog(first)
+            duplicate, = self.catalog(other)
+            with ZipFile(self.downloads / f"{entry['id']}.zip") as archive:
+                receipt = json.loads(archive.read("receipt.json"))
+            replacement = duplicate["name"].removeprefix(evidence.RECEIPT_PREFIX)
+            with self.subTest(target=receipt["target"]), patch.dict(entry, name=duplicate["name"]):
+                self.write_receipt(entry, receipt | {"target": replacement})
+                with self.assertRaisesRegex(evidence.EvidenceError, receipt["target"]):
+                    self.verify()
+                self.assertFalse(self.snapshot.exists())
+            self.write_receipt(entry, receipt)
+
+    def test_one_dispatch_cannot_supply_two_targets(self):
+        entry, = self.catalog(456)
+        second, = self.catalog(810)
+        extra = second | {"workflow_run": entry["workflow_run"]}
+        url = f"{self.base}/actions/runs/456/artifacts?per_page=100"
+        with patch.dict(self.responses[url], artifacts=[entry, extra], total_count=2), self.assertRaisesRegex(
+                evidence.EvidenceError, "one clean-machine receipt"):
             self.verify()
         self.assertFalse(self.snapshot.exists())
+
+    def test_rechecks_target_coverage_and_dispatch_identity_before_issuance(self):
+        committed = json.loads(self.verify())
+        records = committed["receipts"]
+        first, _, other, _ = records
+        saved = self.snapshot / "evidence.json"
+        saved.chmod(0o600)
+        for changes in ({"run_id": other["run_id"]}, {"run_id": 999}, {"run_id": False},
+                        {"target": other["target"]}, {"target": "unapproved"}, {"target": []}):
+            contents = request.canonical_json(committed | {"receipts": [first | changes, *records[1:]]})
+            saved.write_bytes(contents)
+            with self.subTest(change=changes), self.assertRaisesRegex(evidence.EvidenceError, "clean-machine"):
+                evidence.recheck_promotion(self.snapshot, hashlib.sha512(contents).hexdigest())
+
+    def test_missing_record_cannot_be_hidden_by_reordered_receipts(self):
+        records = json.loads(self.verify())["receipts"]
+        runs = self.facts["e2e_run_ids"]
+        evidence._check_installations(list(reversed(records)), runs)
+        with self.assertRaisesRegex(evidence.EvidenceError, "one clean-machine receipt"):
+            evidence._check_installations(records[1:], runs)
 
     def test_rejects_a_changed_manifest_or_bootstrap(self):
         original = self.manifest.read_bytes()
@@ -286,7 +334,7 @@ if args.print_bootstrap_sha512:
 
     def test_rechecks_unique_tls_channels_across_targets_on_issuance(self):
         committed = json.loads(self.verify())
-        first, second = committed["receipts"]
+        first, second, *_ = committed["receipts"]
         second["coordinator_tls"]["initial_heartbeat"] = first["coordinator_tls"]["heartbeat_after_reboot"]
         with self.assertRaisesRegex(evidence.EvidenceError, "repeated"):
             evidence._check_heartbeat_channels(committed["receipts"])
@@ -297,7 +345,7 @@ if args.print_bootstrap_sha512:
         with self.assertRaisesRegex(evidence.EvidenceError, "repeated"):
             evidence.recheck_promotion(self.snapshot, hashlib.sha512(contents).hexdigest())
 
-    def test_both_platforms_must_identify_the_exact_release_proof(self):
+    def test_all_targets_must_identify_the_exact_release_proof(self):
         for run_id in self.facts["e2e_run_ids"]:
             entry, = self.catalog(run_id)
             with ZipFile(self.downloads / f"{entry['id']}.zip") as archive:
