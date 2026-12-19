@@ -249,12 +249,14 @@ Each approved run is a successful first dispatch on `main`. The
 reviewed test workflow publishes `clean-install-<target>` artifacts,
 each containing one `receipt.json`. Download the ZIPs into the private
 download directory as `<artifact-id>.zip`. A receipt has
-`schema` set to `io.mitosu.clean-install-evidence/v6`, plus `run_id`,
+`schema` set to `io.mitosu.clean-install-evidence/v7`, plus `run_id`,
 `target`, `version`, `release_url`, `manifest_sha512`, `bootstrap_sha512`,
-`bundle_key_sha512`, `bundle_signature_sha512`, `ssh`, `coordinator_tls` and `checks`. Each receipt
+`bundle_key_sha512`, `bundle_signature_sha512`, `ssh`, `coordinator_tls`,
+`installation` and `checks`. Each receipt
 must match the SHA-512 of the approved ML-DSA-87 DER public key and
-the exact detached signature verified by the controller. The version 7
-private evidence records those hashes, the SSH profile and both TLS observations. Renew the clean-machine evidence
+the exact detached signature verified by the controller. The version 9
+private evidence records those hashes, the installation measurements,
+the SSH profile and both TLS observations. Renew the clean-machine evidence
 if the key or signature changes, even when the installer bytes stay the same.
 The verifier requires `clean_install`, `scope_identity`,
 `initial_heartbeat`, `heartbeat_after_reboot`, `post_quantum_ssh` and
@@ -263,6 +265,14 @@ to be true. Each approved run must supply exactly one clean-install
 receipt. The controller verifies the ZIP against the GitHub artifact
 digest and requires all four targets before committing the evidence.
 It rechecks target coverage and the approved run IDs before signing.
+
+The controller independently selects one payload per target from the signed
+manifest at review and again before signing. Each `installation` record
+must match its `payload_size` and `payload_sha512`. Both `initial_sha512`
+and `after_reboot_sha512` must equal `executable_sha512`. Linux requires
+the exact signed binary, including `executable_size`. On macOS the reviewed
+test workflow measures the executable inside the verified package. Repeated
+runs for the same target must report the same executable size and digest.
 
 | System | ARM64 | x86-64 |
 | --- | --- | --- |

@@ -33,8 +33,8 @@ COORDINATOR_TLS = {
     "protocol": "TLSv1_3", "group": "X25519MLKEM768", "cipher": "TLS13_AES_256_GCM_SHA384",
     "signer": "ML_DSA_87",
 }
-RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v6"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v8"
+RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v7"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v9"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot",
                    "post_quantum_ssh", "post_quantum_coordinator_tls"}
 RECEIPT_PREFIX = "clean-install-"
@@ -77,6 +77,57 @@ def _check_installations(records, run_ids):
     if missing:
         raise EvidenceError("Missing clean-machine targets: " + ", ".join(sorted(missing)))
     _check_heartbeat_channels(records)
+
+
+def _signed_payloads(manifest):
+    """Select one signed payload for each supported target, independently of the test workflow."""
+    targets = {target.encode(): target for target in INSTALL_TARGETS}
+    payloads = {}
+    names = set()
+    for line in manifest.splitlines():
+        row = line.split(b"\t")
+        if len(row) < 3 or row[0] != b"artifact" or row[2] != b"payload":
+            continue
+        target = targets.get(row[1])
+        if target is None or target in payloads:
+            raise EvidenceError("Unexpected or duplicate signed payload target")
+        kind = b"pkg" if target in APPLE_TARGETS else b"binary"
+        if (len(row) != 8 or row[3] != kind or row[4] in names
+                or not re.fullmatch(rb"[0-9A-Za-z][0-9A-Za-z._+-]{0,254}", row[4])
+                or not re.fullmatch(rb"[1-9][0-9]{0,18}", row[5])
+                or not re.fullmatch(rb"[0-9a-f]{128}", row[6]) or row[6] == b"0" * 128):
+            raise EvidenceError("Invalid signed payload record")
+        names.add(row[4])
+        payloads[target] = (int(row[5]), row[6].decode("ascii"))
+    if payloads.keys() != INSTALL_TARGETS:
+        raise EvidenceError("Missing signed payload for a clean-machine target")
+    return payloads
+
+
+def _check_payloads(records, manifest):
+    payloads = _signed_payloads(manifest)
+    seen = {}
+    for record in records:
+        target = record["target"]
+        proof = record.get("installation")
+        if not isinstance(proof, dict):
+            raise EvidenceError("Missing clean-machine installation measurements")
+        size, digest = proof.get("executable_size"), proof.get("executable_sha512")
+        payload_size, payload_digest = payloads[target]
+        if (type(proof.get("payload_size")) is not int or type(size) is not int or not 0 < size < 10**19
+                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{128}", digest)
+                or digest == "0" * 128 or proof != {
+                    "payload_size": payload_size, "payload_sha512": payload_digest,
+                    "executable_size": size, "executable_sha512": digest,
+                    "initial_sha512": digest, "after_reboot_sha512": digest,
+                }):
+            raise EvidenceError("The signed payload or installed executable measurements differ")
+        if target in APPLE_TARGETS and digest == payload_digest:
+            raise EvidenceError("The package digest cannot identify the installed executable")
+        if target not in APPLE_TARGETS and (size, digest) != payloads[target]:
+            raise EvidenceError("The Linux executable must be the signed payload")
+        if seen.setdefault(target, (size, digest)) != (size, digest):
+            raise EvidenceError("Different executables reported for the same signed payload")
 
 
 def _check_controller_jobs(records, revision):
@@ -220,14 +271,15 @@ class PromotionEvidenceVerifier:
         stages = {"clean", "install", "initial_heartbeat", "reboot", "heartbeat_after_reboot"}
         if expected["target"] in APPLE_TARGETS:
             stages.add("package")
-        if (set(receipt) != {*expected, "checks", "ssh", "coordinator_tls"}
+        if (set(receipt) != {*expected, "checks", "ssh", "coordinator_tls", "installation"}
                 or receipt["ssh"] != {stage: SSH_PROFILE for stage in stages}
                 or any(receipt.get(key) != value for key, value in expected.items())
                 or type(receipt["run_id"]) is not int or checks.keys() != REQUIRED_CHECKS
                 or any(value is not True for value in checks.values())):
             raise EvidenceError("A clean-machine receipt does not prove the approved release and all required checks")
         return {"artifact_id": artifact_id, "sha256": sha256, "sha512": sha512, "target": expected["target"],
-                "run_id": expected["run_id"], "coordinator_tls": receipt["coordinator_tls"]}
+                "run_id": expected["run_id"], "coordinator_tls": receipt["coordinator_tls"],
+                "installation": receipt["installation"]}
 
     def __call__(self, kind: str, facts: bytes) -> bytes:
         if kind != "promotion":
@@ -278,6 +330,10 @@ class PromotionEvidenceVerifier:
                     raise EvidenceError("A clean-machine artifact catalog changed during verification")
             _check_installations(receipt_records, approved["e2e_run_ids"])
             _check_controller_jobs(receipt_records, self.workflow_sha)
+            manifest = _read_file(self.snapshot / "manifest.tsv", RELEASE_FILES["manifest.tsv"])
+            if hashlib.sha512(manifest).hexdigest() != manifest_sha512:
+                raise EvidenceError("The signed manifest changed during clean-machine verification")
+            _check_payloads(receipt_records, manifest)
             receipt = canonical_json({
                 "schema": EVIDENCE_SCHEMA, "promotion": approved, "release_sha512": release,
                 "ssh_profile": SSH_PROFILE,
@@ -315,8 +371,11 @@ def _committed_evidence(snapshot, committed_sha512):
             or release.get("bootstrap") != approved["bootstrap_sha512"]):
         raise EvidenceError("The committed release digests differ from the reviewed promotion")
     for name, limit in RELEASE_FILES.items():
-        if hashlib.sha512(_read_file(snapshot / name, limit)).hexdigest() != release.get(name):
+        data = _read_file(snapshot / name, limit)
+        if hashlib.sha512(data).hexdigest() != release.get(name):
             raise EvidenceError("The staged release differs from the committed promotion")
+        if name == "manifest.tsv":
+            _check_payloads(receipt["receipts"], data)
     return receipt
 
 

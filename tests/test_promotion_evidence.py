@@ -71,7 +71,22 @@ if args.print_bootstrap_sha512:
         self.bootstrap = self.root / "bootstrap"
         self.proof = self.root / "proof"
         self.version = "1.2.3"
-        self.manifest.write_bytes(f"MITOSU_INSTALL_RELEASE_V2\nversion\t{self.version}\n".encode())
+        rows = ["MITOSU_INSTALL_RELEASE_V2", f"version\t{self.version}"]
+        installations = {}
+        for platform in sorted(evidence.INSTALL_TARGETS):
+            executable = f"program-{platform}".encode()
+            mac = platform in evidence.APPLE_TARGETS
+            payload = b"package-" + executable if mac else executable
+            kind = "pkg" if mac else "binary"
+            digest = hashlib.sha512(payload).hexdigest()
+            binary = hashlib.sha512(executable).hexdigest()
+            rows.append(f"artifact\t{platform}\tpayload\t{kind}\tapp-{platform}\t{len(payload)}\t{digest}\t-")
+            installations[platform] = {
+                "payload_size": len(payload), "payload_sha512": digest,
+                "executable_size": len(executable), "executable_sha512": binary,
+                "initial_sha512": binary, "after_reboot_sha512": binary,
+            }
+        self.manifest.write_bytes(("\n".join(rows) + "\n").encode())
         self.bootstrap.write_bytes(b"#!/bin/sh\nexit 0\n")
         bootstrap = hashlib.sha512(self.bootstrap.read_bytes())
         self.sign_bundle()
@@ -118,6 +133,7 @@ if args.print_bootstrap_sha512:
                        "manifest_sha512": self.facts["manifest_sha512"], "bootstrap_sha512": bootstrap.hexdigest(),
                        "bundle_key_sha512": hashlib.sha512(self.public.read_bytes()).hexdigest(),
                        "bundle_signature_sha512": hashlib.sha512(self.proof.read_bytes()).hexdigest(),
+                       "installation": installations[platform],
                        "ssh": {stage: evidence.SSH_PROFILE for stage in stages},
                        "coordinator_tls": {
                            "initial_heartbeat": tls | {"channel_sha256": f"{index:064x}"},
@@ -214,7 +230,7 @@ if args.print_bootstrap_sha512:
 
     def test_committed_evidence_requires_the_current_schema(self):
         previous = json.loads(self.verify())
-        previous["schema"] = "io.mitosu.private-promotion-evidence/v7"
+        previous["schema"] = "io.mitosu.private-promotion-evidence/v8"
         contents = request.canonical_json(previous)
         saved = self.snapshot / "evidence.json"
         saved.chmod(0o600)
@@ -283,6 +299,82 @@ if args.print_bootstrap_sha512:
         with self.assertRaisesRegex(evidence.EvidenceError, "one clean-machine receipt"):
             evidence._check_installations(records[1:], runs)
 
+    def test_valid_signature_on_a_manifest_without_payloads_cannot_authorize_promotion(self):
+        self.manifest.write_bytes(f"MITOSU_INSTALL_RELEASE_V2\nversion\t{self.version}\n".encode())
+        self.facts["manifest_sha512"] = hashlib.sha512(self.manifest.read_bytes()).hexdigest()
+        self.sign_bundle()
+        for run_id in self.facts["e2e_run_ids"]:
+            entry, = self.catalog(run_id)
+            with ZipFile(self.downloads / f"{entry['id']}.zip") as archive:
+                receipt = json.loads(archive.read("receipt.json"))
+            receipt["manifest_sha512"] = self.facts["manifest_sha512"]
+            receipt["bundle_signature_sha512"] = hashlib.sha512(self.proof.read_bytes()).hexdigest()
+            self.write_receipt(entry, receipt)
+        with self.assertRaisesRegex(evidence.EvidenceError, "Missing signed payload"):
+            self.verify()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_missing_or_invalid_signed_payloads_cannot_back_installations(self):
+        lines = self.manifest.read_bytes().splitlines()
+        header = lines[:2]
+        row, other, *rest = lines[2:]
+        cols = row.split(b"\t")
+        def changed(index, value):
+            fields = cols.copy()
+            fields[index] = value
+            return b"\t".join(fields)
+        malformed = [changed(1, b"other"), changed(3, b"binary" if cols[3] == b"pkg" else b"pkg"),
+                     changed(4, b"../file"), changed(4, other.split(b"\t")[4]), changed(5, b"0"),
+                     changed(5, b"01"), changed(6, b"0" * 128), changed(6, b"a" * 64), row + b"\textra"]
+        for rows in ([], [other, *rest], [row, row, other, *rest],
+                     *([bad, other, *rest] for bad in malformed)):
+            with self.subTest(rows=rows), self.assertRaisesRegex(evidence.EvidenceError, "signed payload"):
+                evidence._signed_payloads(b"\n".join(header + rows))
+        mixed = lines + [row.replace(b"\tpayload\t", b"\tinstaller\t")]
+        self.assertEqual(evidence._signed_payloads(b"\n".join(mixed)).keys(), evidence.INSTALL_TARGETS)
+
+    def test_staging_rejects_missing_or_changed_installation_measurements(self):
+        for run_id in self.facts["e2e_run_ids"]:
+            entry, = self.catalog(run_id)
+            with ZipFile(self.downloads / f"{entry['id']}.zip") as archive:
+                original = json.loads(archive.read("receipt.json"))
+            proof = original["installation"]
+            for name in proof:
+                with self.subTest(run_id=run_id, name=name):
+                    altered = proof | {name: True if name.endswith("size") else "e" * 128}
+                    self.write_receipt(entry, original | {"installation": altered})
+                    with self.assertRaisesRegex(evidence.EvidenceError, "measurements"):
+                        self.verify()
+                    self.assertFalse(self.snapshot.exists())
+            self.write_receipt(entry, original)
+
+    def test_rechecks_payload_and_both_heartbeat_measurements_before_issuance(self):
+        document = json.loads(self.verify())
+        saved = self.snapshot / "evidence.json"
+        saved.chmod(0o600)
+        for record in document["receipts"]:
+            proof = record["installation"]
+            replacement = proof["payload_sha512"] if record["target"] in evidence.APPLE_TARGETS else "d" * 128
+            cases = [None, {}, proof | {"extra": 1}, proof | {"payload_size": float(proof["payload_size"])},
+                     proof | {"executable_size": 0}, proof | {"initial_sha512": "1" * 128},
+                     proof | {"after_reboot_sha512": "2" * 128}, proof | {"payload_sha512": "3" * 128},
+                     proof | {"executable_sha512": replacement, "initial_sha512": replacement,
+                              "after_reboot_sha512": replacement}]
+            for value in cases:
+                with self.subTest(target=record["target"], value=value), patch.dict(record, installation=value):
+                    content = request.canonical_json(document)
+                    saved.write_bytes(content)
+                    with self.assertRaises(evidence.EvidenceError):
+                        evidence.recheck_promotion(self.snapshot, hashlib.sha512(content).hexdigest())
+
+    def test_repeated_mac_installs_must_agree_on_the_extracted_executable(self):
+        records = json.loads(self.verify())["receipts"]
+        other = records[0].copy()
+        other["installation"] = records[0]["installation"].copy()
+        other["installation"]["executable_size"] += 1
+        with self.assertRaisesRegex(evidence.EvidenceError, "Different executables"):
+            evidence._check_payloads([*records, other], self.manifest.read_bytes())
+
     def test_rejects_a_changed_manifest_or_bootstrap(self):
         original = self.manifest.read_bytes()
         self.manifest.write_bytes(original + b"changed")
@@ -318,7 +410,7 @@ if args.print_bootstrap_sha512:
             {"checks": initial["checks"] | {"heartbeat_after_reboot": False}},
             {"checks": initial["checks"] | {"post_quantum_ssh": False}},
             {"checks": {key: value for key, value in initial["checks"].items() if key != "post_quantum_ssh"}},
-            {"schema": "io.mitosu.clean-install-evidence/v5"},
+            {"schema": "io.mitosu.clean-install-evidence/v6"},
             {"checks": initial["checks"] | {"post_quantum_coordinator_tls": False}},
             {"checks": {k: v for k, v in initial["checks"].items() if k != "post_quantum_coordinator_tls"}},
             {"bundle_key_sha512": "e" * 128},
