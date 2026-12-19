@@ -16,6 +16,7 @@ import sys
 from zipfile import ZipFile
 
 from .build_evidence import MAIN, EvidenceError, _archive_hashes, archive_record
+from .job_evidence import INSTALL_JOBS, JOBS_PATH, check_jobs, verified_jobs
 from .oidc import SHA40, _json_object
 from .request import APPLE_TARGETS, INSTALL_TARGETS, RequestError, canonical_json, stable_predecessor, validate_promotion_facts
 from .review import _get, _id, _object
@@ -33,7 +34,7 @@ COORDINATOR_TLS = {
     "signer": "ML_DSA_87",
 }
 RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v6"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v7"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v8"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot",
                    "post_quantum_ssh", "post_quantum_coordinator_tls"}
 RECEIPT_PREFIX = "clean-install-"
@@ -76,6 +77,15 @@ def _check_installations(records, run_ids):
     if missing:
         raise EvidenceError("Missing clean-machine targets: " + ", ".join(sorted(missing)))
     _check_heartbeat_channels(records)
+
+
+def _check_controller_jobs(records, revision):
+    seen = set()
+    for record in records:
+        ids = check_jobs(record.get("jobs"), record["run_id"], revision, INSTALL_JOBS)
+        if seen & ids:
+            raise EvidenceError("A controller job was reused across clean-machine runs")
+        seen.update(ids)
 
 
 def _check_heartbeat_channels(records):
@@ -167,6 +177,7 @@ class PromotionEvidenceVerifier:
                 or any(not _id(_object(run.get(key)).get("id"), self.repository_id)
                        for key in ("repository", "head_repository"))):
             raise EvidenceError("A promotion run lacks a successful first dispatch of the pinned clean-machine workflow")
+        return verified_jobs(_get(run_url + JOBS_PATH, self.read_token), run_id, self.workflow_sha, INSTALL_JOBS)
 
     def _catalog(self, url, run_id):
         result = _get(url, self.read_token)
@@ -249,7 +260,7 @@ class PromotionEvidenceVerifier:
             receipt_records = []
             for run_id in approved["e2e_run_ids"]:
                 url = f"{base}/actions/runs/{run_id}"
-                self._verify_run(url, run_id)
+                jobs = self._verify_run(url, run_id)
                 artifacts_url = f"{url}/artifacts?per_page=100"
                 catalog = self._catalog(artifacts_url, run_id)
                 for target, record in sorted(catalog.items()):
@@ -260,11 +271,13 @@ class PromotionEvidenceVerifier:
                         "bundle_key_sha512": release["bundle-public.der"],
                         "bundle_signature_sha512": release["bundle.ml-dsa-87.sig"],
                     }
-                    receipt_records.append(self._stage_receipt(record, expected))
-                self._verify_run(url, run_id)
+                    receipt_records.append(self._stage_receipt(record, expected) | {"jobs": jobs})
+                if self._verify_run(url, run_id) != jobs:
+                    raise EvidenceError("The controller jobs changed during verification")
                 if self._catalog(artifacts_url, run_id) != catalog:
                     raise EvidenceError("A clean-machine artifact catalog changed during verification")
             _check_installations(receipt_records, approved["e2e_run_ids"])
+            _check_controller_jobs(receipt_records, self.workflow_sha)
             receipt = canonical_json({
                 "schema": EVIDENCE_SCHEMA, "promotion": approved, "release_sha512": release,
                 "ssh_profile": SSH_PROFILE,
@@ -293,6 +306,10 @@ def _committed_evidence(snapshot, committed_sha512):
     except RequestError as error:
         raise EvidenceError(f"Invalid committed promotion facts: {error}") from error
     _check_installations(receipt.get("receipts"), approved["e2e_run_ids"])
+    revision = receipt.get("workflow_sha")
+    if not isinstance(revision, str) or not SHA40.fullmatch(revision):
+        raise EvidenceError("Expected the pinned clean-machine workflow revision")
+    _check_controller_jobs(receipt["receipts"], revision)
     release = _object(receipt.get("release_sha512"))
     if (release.get("manifest.tsv") != approved["manifest_sha512"]
             or release.get("bootstrap") != approved["bootstrap_sha512"]):

@@ -12,6 +12,7 @@ from zipfile import ZipFile
 
 from release_gate import build_evidence, controller, request
 from approval_fixture import approval
+from job_fixture import build_jobs
 
 
 class BuildEvidenceTests(unittest.TestCase):
@@ -55,6 +56,8 @@ class BuildEvidenceTests(unittest.TestCase):
             },
             self.tags: [{"ref": f"refs/tags/v{self.version}-preview"}],
         }
+        self.jobs = f"{self.run}/attempts/1/jobs?per_page=100"
+        self.responses[self.jobs] = build_jobs(self.run_id, self.source)
         archives = []
         for index, (name, members) in enumerate(build_evidence.MEMBERS.items(), 1):
             entry = {"id": index, "name": name, "expired": False, "workflow_run": {
@@ -206,6 +209,80 @@ class BuildEvidenceTests(unittest.TestCase):
     def evidence(self):
         with patch.object(build_evidence, "_get", side_effect=self.api):
             return self.verify("release", request.canonical_json(self.approved))
+
+    def test_hosted_intel_job_cannot_authorize_the_build(self):
+        self.responses[self.jobs]["jobs"][0]["labels"] = ["macos-26-intel"]
+        with self.assertRaisesRegex(build_evidence.EvidenceError, "self-hosted"):
+            self.evidence()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_rejects_unverified_build_jobs_before_staging(self):
+        response = self.responses[self.jobs]
+        intel, arm, _, _, unused = response["jobs"]
+        for changes in ({"labels": arm["labels"]}, {"labels": ["self-hosted"]}, {"runner_id": None},
+                        {"runner_id": False}, {"run_attempt": True}, {"run_id": 555}, {"head_sha": self.tip},
+                        {"status": "queued"}, {"conclusion": "skipped"}, {"id": arm["id"]},
+                        {"name": arm["name"]}, {"name": "other"}, {"steps": []},
+                        {"steps": [*intel["steps"], intel["steps"][1]]}):
+            with self.subTest(change=changes), patch.dict(intel, changes), self.assertRaises(
+                    build_evidence.EvidenceError):
+                self.evidence()
+            self.assertFalse(self.snapshot.exists())
+        for changes in ({"runner_id": 3}, {"conclusion": "success"}, {"steps": intel["steps"]},
+                        {"labels": ["self-hosted"]}, {"name": "unreviewed"}):
+            with self.subTest(unused=changes), patch.dict(unused, changes), self.assertRaises(
+                    build_evidence.EvidenceError):
+                self.evidence()
+        with patch.dict(response, total_count=6), self.assertRaises(build_evidence.EvidenceError):
+            self.evidence()
+        with patch.dict(response, jobs=response["jobs"][1:], total_count=4), self.assertRaises(
+                build_evidence.EvidenceError):
+            self.evidence()
+
+    def test_omitted_runtime_and_different_api_order_are_equivalent(self):
+        def get(path, token, expected_type=dict):
+            value = self.api(path, token, expected_type)
+            if path == self.jobs and self.snapshot.exists():
+                return {"total_count": 4, "jobs": list(reversed(value["jobs"][:4]))}
+            return value
+
+        with patch.object(build_evidence, "_get", side_effect=get):
+            result = json.loads(self.verify("release", request.canonical_json(self.approved)))
+        self.assertEqual({item["name"] for item in result["jobs"]}, {
+            f"build ({target})" for target in request.INSTALL_TARGETS
+        })
+
+    def test_failed_or_skipped_trust_checks_cannot_qualify(self):
+        for row in self.responses[self.jobs]["jobs"]:
+            for step in row["steps"]:
+                with self.subTest(name=step["name"]), patch.dict(step, conclusion="skipped"), self.assertRaises(
+                        build_evidence.EvidenceError):
+                    self.evidence()
+        self.assertFalse(self.snapshot.exists())
+
+    def test_runner_change_during_staging_discards_build(self):
+        def get(path, token, expected_type=dict):
+            value = self.api(path, token, expected_type)
+            if path == self.jobs and self.snapshot.exists():
+                value["jobs"][1]["runner_id"] += 1
+            return value
+
+        with patch.object(build_evidence, "_get", side_effect=get), self.assertRaisesRegex(
+                build_evidence.EvidenceError, "jobs changed"):
+            self.verify("release", request.canonical_json(self.approved))
+        self.assertFalse(self.snapshot.exists())
+
+    def test_committed_build_requires_all_four_self_hosted_jobs(self):
+        document = json.loads(self.evidence())
+        self.assertEqual(len(document["jobs"]), 4)
+        saved = self.snapshot / "evidence.json"
+        saved.chmod(0o600)
+        for field, value in (("schema", "io.mitosu.private-build-evidence/v1"), ("jobs", {}),
+                             ("jobs", document["jobs"][:-1])):
+            content = request.canonical_json(document | {field: value})
+            saved.write_bytes(content)
+            with self.assertRaises(build_evidence.EvidenceError):
+                build_evidence.recheck_snapshot(self.snapshot, hashlib.sha512(content).hexdigest())
 
     def test_missing_or_malformed_trust_is_rejected_before_download(self):
         without = self.approved.copy()

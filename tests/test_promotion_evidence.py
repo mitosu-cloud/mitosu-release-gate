@@ -15,6 +15,7 @@ from zipfile import ZipFile
 
 from release_gate import controller, promotion_evidence as evidence, request
 from approval_fixture import approval
+from job_fixture import install_jobs
 
 
 class PromotionEvidenceTests(unittest.TestCase):
@@ -96,6 +97,7 @@ if args.print_bootstrap_sha512:
             "x86_64-apple-darwin", "aarch64-unknown-linux-musl",
         ), strict=True), 1):
             url = f"{self.base}/actions/runs/{run_id}"
+            self.responses[f"{url}/attempts/1/jobs?per_page=100"] = install_jobs(run_id, self.revision)
             self.responses[url] = {
                 "id": run_id, "workflow_id": self.workflow_id, "path": self.workflow, "run_attempt": 1,
                 "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
@@ -152,6 +154,46 @@ if args.print_bootstrap_sha512:
         with patch.object(evidence, "_get", side_effect=self.api):
             return self.verifier("promotion", request.canonical_json(self.facts))
 
+    def test_hosted_controller_cannot_approve_clean_install(self):
+        response = self.responses[f"{self.base}/actions/runs/456/attempts/1/jobs?per_page=100"]
+        job, = response["jobs"]
+        for changes in ({"labels": ["ubuntu-latest"]}, {"labels": ["self-hosted", "Linux", "X64"]},
+                        {"run_id": 789}, {"run_attempt": 2}, {"runner_id": 0}, {"steps": []}):
+            with self.subTest(change=changes), patch.dict(job, changes), self.assertRaises(evidence.EvidenceError):
+                self.verify()
+            self.assertFalse(self.snapshot.exists())
+
+    def test_controller_job_must_stay_fixed_through_download(self):
+        path = f"{self.base}/actions/runs/456/attempts/1/jobs?per_page=100"
+        reads = 0
+
+        def get(url, token):
+            nonlocal reads
+            result = self.api(url, token)
+            if url == path:
+                reads += 1
+                result["jobs"][0]["id"] += 1
+            return result
+
+        with patch.object(evidence, "_get", side_effect=get), self.assertRaisesRegex(
+                evidence.EvidenceError, "jobs changed"):
+            self.verifier("promotion", request.canonical_json(self.facts))
+        self.assertEqual(reads, 2)
+        self.assertFalse(self.snapshot.exists())
+
+    def test_committed_promotion_rechecks_dispatch_jobs(self):
+        document = json.loads(self.verify())
+        first, second = document["receipts"][:2]
+        saved = self.snapshot / "evidence.json"
+        saved.chmod(0o600)
+        for replacement in ([], second["jobs"], [first["jobs"][0] | {"runner_id": False}],
+                            [first["jobs"][0] | {"id": second["jobs"][0]["id"]}]):
+            with patch.dict(first, jobs=replacement):
+                content = request.canonical_json(document)
+                saved.write_bytes(content)
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence.recheck_promotion(self.snapshot, hashlib.sha512(content).hexdigest())
+
     def test_binds_the_verified_bundle_and_all_four_targets(self):
         receipt = self.verify()
         result = json.loads(receipt)
@@ -172,7 +214,7 @@ if args.print_bootstrap_sha512:
 
     def test_committed_evidence_requires_the_current_schema(self):
         previous = json.loads(self.verify())
-        previous["schema"] = "io.mitosu.private-promotion-evidence/v6"
+        previous["schema"] = "io.mitosu.private-promotion-evidence/v7"
         contents = request.canonical_json(previous)
         saved = self.snapshot / "evidence.json"
         saved.chmod(0o600)

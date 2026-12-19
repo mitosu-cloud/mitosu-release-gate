@@ -15,6 +15,7 @@ import tempfile
 from urllib.parse import quote
 from zipfile import ZipFile
 
+from .job_evidence import BUILD_JOBS, JOBS_PATH, EvidenceError, check_jobs, verified_jobs
 from .oidc import SHA40, _json_object
 from .request import APPLE_TARGETS, LINUX_TARGETS, SOURCE_REPOSITORY, RequestError, canonical_json, validate_release_facts
 from .review import _get, _id, _object
@@ -36,10 +37,7 @@ MAX_SBOM_BYTES = 8 * 1024 * 1024
 MAX_RECEIPT_BYTES = 64 * 1024
 ARTIFACT_DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 
-
-class EvidenceError(ValueError):
-    """The private build failed release evidence verification."""
-
+EVIDENCE_SCHEMA = "io.mitosu.private-build-evidence/v2"
 
 # Independently pin the 0x0022 provider in the private approval controller.
 OPENMLS_REVISION = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562"
@@ -276,6 +274,7 @@ class BuildEvidenceVerifier:
                 or any(not _id(_object(run.get(key)).get("id"), self.repository_id)
                        for key in ("repository", "head_repository"))):
             raise EvidenceError("The approved source lacks a successful first dispatch of the pinned private build")
+        return verified_jobs(_get(url + JOBS_PATH, self.read_token), run_id, source, BUILD_JOBS)
 
     def _tag_is_unused(self, base, version):
         full_ref = f"refs/tags/v{version}"
@@ -301,7 +300,7 @@ class BuildEvidenceVerifier:
                 or repository.get("default_branch") != MAIN or not _id(repository.get("id"), self.repository_id)):
             raise EvidenceError("GitHub returned a different private source repository")
         run_url = f"{base}/actions/runs/{run_id}"
-        self._run(run_url, run_id, source)
+        jobs = self._run(run_url, run_id, source)
 
         branch = _get(f"{base}/branches/{MAIN}", self.read_token)
         tip = _object(branch.get("commit")).get("sha")
@@ -336,12 +335,13 @@ class BuildEvidenceVerifier:
                 _verify_members(archive, name, version, source)
                 archive.chmod(0o400)
                 records[name] = {"artifact_id": artifact_id, "size": size, "sha256": digest, "sha512": sha512}
-            self._run(run_url, run_id, source)
+            if self._run(run_url, run_id, source) != jobs:
+                raise EvidenceError("The build jobs changed while the release snapshot was verified")
             if _archive_catalog(_get(artifacts_url, self.read_token), self.repository_id, run_id, source) != catalog:
                 raise EvidenceError("The artifact catalog changed while the release snapshot was verified")
             self._tag_is_unused(base, version)
             receipt = canonical_json({
-                "schema": "io.mitosu.private-build-evidence/v1", "release": approved, "repository_id": self.repository_id,
+                "schema": EVIDENCE_SCHEMA, "jobs": jobs, "release": approved, "repository_id": self.repository_id,
                 "workflow_id": self.workflow_id, "run_attempt": 1, "artifacts": records,
             })
             receipt_file = self.snapshot / "evidence.json"
@@ -365,9 +365,12 @@ def _committed_receipt(snapshot, committed_sha512):
         raise EvidenceError("The evidence receipt differs from the committed approval")
     document = _json_object(receipt)
     artifacts = _object(document.get("artifacts"))
-    if document.get("schema") != "io.mitosu.private-build-evidence/v1" or artifacts.keys() != MEMBERS.keys():
+    if document.get("schema") != EVIDENCE_SCHEMA or artifacts.keys() != MEMBERS.keys():
         raise EvidenceError("The committed receipt is missing the release archives")
-    _release_facts(canonical_json(_object(document.get("release"))))
+    approved = _release_facts(canonical_json(_object(document.get("release"))))
+    if not _id(document.get("run_attempt"), 1):
+        raise EvidenceError("Expected the original private build attempt")
+    check_jobs(document.get("jobs"), approved["build_run_id"], approved["source_sha"], BUILD_JOBS)
     identifiers = set()
     for record in artifacts.values():
         record = _object(record)

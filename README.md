@@ -205,6 +205,30 @@ SHA-256 and SHA-512 before extracting the signing inputs. Promotion uses a
 separate evidence verifier for the approved manifest and clean-install runs.
 [Actions artifact API](https://docs.github.com/en/rest/actions/artifacts#list-workflow-run-artifacts) · [GitHub artifact digests](https://docs.github.com/en/actions/tutorials/store-and-share-data#validating-artifacts)
 
+### Verify self-hosted execution
+
+The private controller reads the [first attempt’s jobs](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+before and after checking each run’s artifacts. The existing Actions read
+permission covers this request. Each required job must have a runner ID,
+the reviewed self-hosted labels, the approved revision and successful
+verification steps. A missing job, a changed assignment or an incomplete
+response stops approval. The private receipt records the job and runner
+IDs, labels and required steps for rechecking before signing.
+
+| Dispatch | Required execution |
+| --- | --- |
+| Linux builds | Both targets cross-compile on self-hosted Linux x64. The x64 job also verifies the signed VM fixture and produces the SPDX inventory. |
+| Mac builds | Apple Silicon and Intel run on their respective self-hosted architectures. Intel must also pass the executable architecture check. |
+| Clean installation | Each dispatch uses a self-hosted Linux x64 controller with the `mitosu-clean-install-controller` label and verifies installation, enrollment and reboot. |
+
+Every distribution job must build, check linked public trust and upload
+its artifacts. The separate runtime workflow may appear as a skipped job
+only if it has no steps or runner assignment. The controller rejects older
+private receipts that omit the job records. Update the private verifier
+and the reviewed workflow together when changing job or step names.
+The records establish which jobs GitHub assigned. Worker isolation and
+integrity still need independent review.
+
 ### Stable installer promotion evidence
 
 Use `release_gate.promotion_evidence.PromotionEvidenceVerifier` as the
