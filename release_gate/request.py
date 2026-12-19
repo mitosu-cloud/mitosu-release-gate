@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
-SCHEMA = "io.mitosu.release-authorization/v1"
+SCHEMA = "io.mitosu.release-authorization/v2"
 GATE_REPOSITORY = "mitosu-cloud/mitosu-release-gate"
 GATE_REPOSITORY_ID = "1353141754"
 SOURCE_REPOSITORY = "mitosu-cloud/mitosuagent"
@@ -32,8 +32,11 @@ WORKFLOW_REFS = {
         "authorize-promotion.yml@refs/heads/main"
     ),
 }
-AUDIENCE_PREFIX = "urn:mitosu:release-gate:v1"
+AUDIENCE_PREFIX = "urn:mitosu:release-gate:v2"
 REQUEST_TTL = timedelta(minutes=8)
+LINUX_TARGETS = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
+APPLE_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+INSTALL_TARGETS = frozenset((*APPLE_TARGETS, *LINUX_TARGETS))
 
 _SEMVER = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -41,7 +44,7 @@ _SEMVER = re.compile(
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SHA512 = re.compile(r"^[0-9a-f]{128}$")
 _POSITIVE_INTEGER = re.compile(r"^[1-9][0-9]*$")
 _CERTIFICATE_BEGIN = b"-----BEGIN CERTIFICATE-----\n"
 _CERTIFICATE_END = b"-----END CERTIFICATE-----\n"
@@ -61,15 +64,15 @@ def canonical_json(value: Mapping[str, Any]) -> bytes:
 
 
 def request_digest(value: Mapping[str, Any]) -> str:
-    return hashlib.sha256(canonical_json(value)).hexdigest()
+    return hashlib.sha512(canonical_json(value)).hexdigest()
 
 
 def request_audience(kind: str, digest: str) -> str:
     if kind not in WORKFLOW_REFS:
         raise RequestError(f"unsupported authorization kind: {kind}")
-    if not _SHA256.fullmatch(digest):
-        raise RequestError("request digest must be lowercase SHA-256 hex")
-    return f"{AUDIENCE_PREFIX}:{kind}:sha256:{digest}"
+    if not _SHA512.fullmatch(digest):
+        raise RequestError("request digest must be lowercase SHA-512 hex")
+    return f"{AUDIENCE_PREFIX}:{kind}:sha512:{digest}"
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -108,10 +111,47 @@ def _sha(value: str, label: str) -> str:
     return value
 
 
-def _sha256(value: str, label: str) -> str:
-    if not _SHA256.fullmatch(value):
-        raise RequestError(f"{label} must be lowercase SHA-256 hex")
+def _sha512(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _SHA512.fullmatch(value):
+        raise RequestError(f"{label} must be lowercase SHA-512 hex")
     return value
+
+
+def validate_release_facts(facts: Mapping[str, Any]) -> None:
+    if (not isinstance(facts, Mapping)
+            or set(facts) != {"source_repository", "source_sha", "version", "build_run_id", "trust_sha512"}
+            or facts["source_repository"] != SOURCE_REPOSITORY
+            or type(facts["build_run_id"]) is not int or facts["build_run_id"] <= 0
+            or not isinstance(facts["source_sha"], str) or not isinstance(facts["version"], str)):
+        raise RequestError("invalid release build facts")
+    _sha(facts["source_sha"], "release source")
+    _version(facts["version"])
+    _sha512(facts["trust_sha512"], "release trust digest")
+
+
+def stable_predecessor(generation: int, digest: str | None) -> tuple[int, str | None]:
+    if (type(generation) is not int or not 0 <= generation < 2**63 - 1
+            or (generation != 0 and digest is None)):
+        raise RequestError("invalid stable channel predecessor")
+    if digest is not None:
+        _sha512(digest, "previous bootstrap digest")
+    return generation, digest
+
+
+def validate_promotion_facts(facts: Mapping[str, Any]) -> None:
+    if (set(facts) != {"version", "manifest_sha512", "bootstrap_sha512", "e2e_run_ids",
+                       "previous_generation", "previous_bootstrap_sha512"}
+            or not isinstance(facts["version"], str)):
+        raise RequestError("invalid promotion facts")
+    _version(facts["version"])
+    _sha512(facts["manifest_sha512"], "manifest digest")
+    _sha512(facts["bootstrap_sha512"], "bootstrap digest")
+    stable_predecessor(facts["previous_generation"], facts["previous_bootstrap_sha512"])
+    run_ids = facts["e2e_run_ids"]
+    if (not isinstance(run_ids, list) or not len(INSTALL_TARGETS) <= len(run_ids) <= 16
+            or any(type(run_id) is not int or run_id <= 0 for run_id in run_ids)
+            or len(run_ids) != len(set(run_ids))):
+        raise RequestError("promotion requires four to sixteen unique positive E2E run IDs")
 
 
 def decode_controller_certificate(value: str) -> bytes:
@@ -158,7 +198,7 @@ def _controller_request(
     if parsed.version != 4 or str(parsed) != request_id:
         raise RequestError("controller request ID must be a canonical UUIDv4")
     return {
-        "certificate_sha256": hashlib.sha256(certificate).hexdigest(),
+        "certificate_sha512": hashlib.sha512(certificate).hexdigest(),
         "request_id": request_id,
     }
 
@@ -229,6 +269,7 @@ def build_release_request(
     version: str,
     source_sha: str,
     build_run_id: str,
+    trust_sha512: str,
     controller_request_id: str,
     controller_certificate: bytes,
     environment: Mapping[str, str],
@@ -244,30 +285,38 @@ def build_release_request(
     request["release"] = {
         "build_run_id": _positive_integer(build_run_id, "private build run ID"),
         "source_repository": SOURCE_REPOSITORY,
-        "source_sha": _sha(source_sha, "source SHA"),
-        "version": _version(version),
+        "source_sha": source_sha,
+        "version": version,
+        "trust_sha512": trust_sha512,
     }
+    validate_release_facts(request["release"])
     return request
 
 
 def build_promotion_request(
     *,
     version: str,
-    manifest_sha256: str,
+    manifest_sha512: str,
+    bootstrap_sha512: str,
+    previous_generation: int,
+    previous_bootstrap_sha512: str | None,
     e2e_run_ids: Sequence[str],
     controller_request_id: str,
     controller_certificate: bytes,
     environment: Mapping[str, str],
     now: datetime,
 ) -> dict[str, Any]:
-    if not e2e_run_ids:
-        raise RequestError("at least one E2E run ID is required")
-    if len(e2e_run_ids) > 16:
-        raise RequestError("at most 16 E2E run IDs may be authorized")
-    parsed_run_ids = [_positive_integer(value, "E2E run ID") for value in e2e_run_ids]
-    if len(parsed_run_ids) != len(set(parsed_run_ids)):
-        raise RequestError("E2E run IDs must be unique")
-
+    if not len(INSTALL_TARGETS) <= len(e2e_run_ids) <= 16:
+        raise RequestError("promotion requires four to sixteen E2E run IDs")
+    facts = {
+        "version": version,
+        "manifest_sha512": manifest_sha512,
+        "bootstrap_sha512": bootstrap_sha512,
+        "previous_generation": previous_generation,
+        "previous_bootstrap_sha512": previous_bootstrap_sha512,
+        "e2e_run_ids": [_positive_integer(value, "E2E run ID") for value in e2e_run_ids],
+    }
+    validate_promotion_facts(facts)
     request = _base_request(
         "promotion",
         environment,
@@ -275,11 +324,7 @@ def build_promotion_request(
         controller_request_id,
         controller_certificate,
     )
-    request["promotion"] = {
-        "e2e_run_ids": parsed_run_ids,
-        "manifest_sha256": _sha256(manifest_sha256, "manifest digest"),
-        "version": _version(version),
-    }
+    request["promotion"] = facts
     return request
 
 
@@ -293,12 +338,12 @@ def write_request_bundle(
     output_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.chmod(output_directory, 0o700)
     request_bytes = canonical_json(request)
-    digest = hashlib.sha256(request_bytes).hexdigest()
+    digest = hashlib.sha512(request_bytes).hexdigest()
     audience = request_audience(str(request["kind"]), digest)
 
     for name, payload in (
         ("request.json", request_bytes),
-        ("request.sha256", f"{digest}  request.json\n".encode("ascii")),
+        ("request.sha512", f"{digest}  request.json\n".encode("ascii")),
         ("controller-certificate.pem", controller_certificate),
     ):
         path = output_directory / name
@@ -328,13 +373,17 @@ def main() -> None:
     release.add_argument("--version", required=True)
     release.add_argument("--source-sha", required=True)
     release.add_argument("--build-run-id", required=True)
+    release.add_argument("--trust-sha512", required=True)
     release.add_argument("--controller-request-id", required=True)
     release.add_argument("--controller-certificate-b64", required=True)
     release.add_argument("--output", type=Path, required=True)
 
     promotion = subparsers.add_parser("promotion")
     promotion.add_argument("--version", required=True)
-    promotion.add_argument("--manifest-sha256", required=True)
+    promotion.add_argument("--manifest-sha512", required=True)
+    promotion.add_argument("--bootstrap-sha512", required=True)
+    promotion.add_argument("--previous-generation", type=int, required=True)
+    promotion.add_argument("--previous-bootstrap-sha512")
     promotion.add_argument("--e2e-run-id", action="append", required=True)
     promotion.add_argument("--controller-request-id", required=True)
     promotion.add_argument("--controller-certificate-b64", required=True)
@@ -348,6 +397,7 @@ def main() -> None:
             version=arguments.version,
             source_sha=arguments.source_sha,
             build_run_id=arguments.build_run_id,
+            trust_sha512=arguments.trust_sha512,
             controller_request_id=arguments.controller_request_id,
             controller_certificate=certificate,
             environment=os.environ,
@@ -356,7 +406,10 @@ def main() -> None:
     else:
         request = build_promotion_request(
             version=arguments.version,
-            manifest_sha256=arguments.manifest_sha256,
+            manifest_sha512=arguments.manifest_sha512,
+            bootstrap_sha512=arguments.bootstrap_sha512,
+            previous_generation=arguments.previous_generation,
+            previous_bootstrap_sha512=arguments.previous_bootstrap_sha512 or None,
             e2e_run_ids=arguments.e2e_run_id,
             controller_request_id=arguments.controller_request_id,
             controller_certificate=certificate,
