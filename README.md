@@ -286,6 +286,14 @@ Each record supplies its reviewed `source_sha`, `report_sha512`,
 and the observed native `platforms`. The catalog does not include clean
 installation, which remains covered by the four workflow receipts above.
 
+Each summary uses `schema` `io.mitosu.release-qualification-report/v1`
+and names its `suite`. Include the same `version`, `manifest_sha512`, and
+`bootstrap_sha512` as the promotion request. Copy the observed `source_sha`,
+`mode`, integer counts, and ordered platform list from the reviewed
+summary into the catalog entry. The controller compares these fields in
+addition to checking the summary's SHA-512 digest. Suite-specific observations
+can accompany the required fields.
+
 Compute `qualification_sha512` from the canonical catalog bytes, then register
 and include that exact value in the promotion dispatch. The independent
 reviewer compares the reported observations with the original run evidence,

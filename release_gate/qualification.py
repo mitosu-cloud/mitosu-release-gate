@@ -10,9 +10,12 @@ from .request import canonical_json
 
 CATALOG = "suite-qualification.json"
 CATALOG_SCHEMA = "io.mitosu.release-qualification/v1"
+REPORT_SCHEMA = "io.mitosu.release-qualification-report/v1"
 MAX_CATALOG_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 512 * 1024
 SHA512 = re.compile(r"[0-9a-f]{128}")
+RELEASE_FIELDS = ("version", "manifest_sha512", "bootstrap_sha512")
+RESULT_FIELDS = ("source_sha", "mode", "passed", "failed", "skipped", "platforms")
 
 # Clean installs use their dedicated GitHub workflow receipts.
 PLATFORMS = {"physical-ipad", "macos-arm64", "macos-x86-64", "linux-arm64", "linux-x86-64"}
@@ -37,17 +40,16 @@ SUITES = {
 
 
 def approved_reports(data, promotion):
-    """Return the exact private report filenames and digests approved for this release."""
+    """Return the reviewed result and report digest for each required suite."""
     if hashlib.sha512(data).hexdigest() != promotion["qualification_sha512"]:
         raise EvidenceError("Suite qualification catalog differs from the reviewed promotion")
     try:
         document = _json_object(data)
     except OidcError as error:
         raise EvidenceError("Invalid suite qualification catalog") from error
-    release_fields = {"version", "manifest_sha512", "bootstrap_sha512"}
-    if (set(document) != {"schema", "suites", *release_fields}
+    if (set(document) != {"schema", "suites", *RELEASE_FIELDS}
             or document["schema"] != CATALOG_SCHEMA or canonical_json(document) != data
-            or any(document[key] != promotion[key] for key in release_fields)):
+            or any(document[key] != promotion[key] for key in RELEASE_FIELDS)):
         raise EvidenceError("Suite qualification must identify the approved release")
     results = document["suites"]
     if not isinstance(results, dict) or results.keys() != SUITES.keys():
@@ -56,9 +58,7 @@ def approved_reports(data, promotion):
     digests = set()
     for suite, required in SUITES.items():
         result = results[suite]
-        if not isinstance(result, dict) or set(result) != {
-            "source_sha", "report_sha512", "mode", "passed", "failed", "skipped", "platforms",
-        }:
+        if not isinstance(result, dict) or set(result) != {"report_sha512", *RESULT_FIELDS}:
             raise EvidenceError(f"Invalid qualification record for {suite}")
         source = result["source_sha"]
         digest = result["report_sha512"]
@@ -73,5 +73,25 @@ def approved_reports(data, promotion):
                 or len(platforms) != len(set(platforms)) or not required.issubset(platforms)):
             raise EvidenceError(f"Incomplete signed qualification for {suite}")
         digests.add(digest)
-        reports[f"qualification-{suite}.json"] = digest
+        reports[suite] = result
     return reports
+
+
+def verify_report(data, suite, result, promotion):
+    """Match a signed-suite summary to the reviewed release and result."""
+    if hashlib.sha512(data).hexdigest() != result["report_sha512"]:
+        raise EvidenceError(f"Suite qualification report differs from the review: {suite}")
+    try:
+        document = _json_object(data)
+    except OidcError as error:
+        raise EvidenceError(f"Invalid qualification report JSON: {suite}") from error
+    expected = {
+        "schema": REPORT_SCHEMA,
+        "suite": suite,
+        **{field: promotion[field] for field in RELEASE_FIELDS},
+        **{field: result[field] for field in RESULT_FIELDS},
+    }
+    for field, value in expected.items():
+        observed = document.get(field)
+        if type(observed) is not type(value) or observed != value:
+            raise EvidenceError(f"Suite qualification report disagrees with the reviewed {field}: {suite}")

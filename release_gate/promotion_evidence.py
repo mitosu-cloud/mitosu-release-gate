@@ -17,8 +17,8 @@ from zipfile import ZipFile
 
 from .build_evidence import MAIN, EvidenceError, _archive_hashes, archive_record
 from .job_evidence import INSTALL_JOBS, JOBS_PATH, check_jobs, verified_jobs
-from .oidc import OidcError, SHA40, _json_object
-from .qualification import CATALOG, MAX_CATALOG_BYTES, MAX_REPORT_BYTES, approved_reports
+from .oidc import SHA40, _json_object
+from .qualification import CATALOG, MAX_CATALOG_BYTES, MAX_REPORT_BYTES, approved_reports, verify_report
 from .request import APPLE_TARGETS, INSTALL_TARGETS, RequestError, canonical_json, stable_predecessor, validate_promotion_facts
 from .review import _get, _id, _object
 
@@ -177,14 +177,10 @@ def _check_qualification(directory, promotion, snapshot=None):
     try:
         catalog = _read_file(directory / CATALOG, MAX_CATALOG_BYTES)
         reports = approved_reports(catalog, promotion)
-        for filename, digest in reports.items():
+        for suite, result in reports.items():
+            filename = f"qualification-{suite}.json"
             report = _read_file(directory / filename, MAX_REPORT_BYTES)
-            if hashlib.sha512(report).hexdigest() != digest:
-                raise EvidenceError(f"Suite qualification report differs from the review: {filename}")
-            try:
-                _json_object(report)
-            except OidcError as error:
-                raise EvidenceError(f"Invalid qualification report JSON: {filename}") from error
+            verify_report(report, suite, result, promotion)
             if snapshot is not None:
                 staged = snapshot / filename
                 with staged.open("xb") as output:

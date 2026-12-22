@@ -148,16 +148,19 @@ if args.print_bootstrap_sha512:
     def write_qualification(self, catalog=None):
         if catalog is None:
             results = {}
+            release = {key: self.facts[key] for key in qualification.RELEASE_FIELDS}
             for suite, required in qualification.SUITES.items():
-                data = request.canonical_json({"suite": suite, "success": True})
-                (self.downloads / f"qualification-{suite}.json").write_bytes(data)
-                results[suite] = {
-                    "source_sha": "c" * 40, "report_sha512": hashlib.sha512(data).hexdigest(),
+                result = {
+                    "source_sha": "c" * 40,
                     "mode": "signed-release", "passed": 1, "failed": 0, "skipped": 0,
                     "platforms": sorted(required or {"linux-x86-64"}),
                 }
-            catalog = {key: self.facts[key] for key in ("version", "manifest_sha512", "bootstrap_sha512")}
-            catalog.update(schema=qualification.CATALOG_SCHEMA, suites=results)
+                data = request.canonical_json({
+                    "schema": qualification.REPORT_SCHEMA, "suite": suite, **release, **result,
+                })
+                (self.downloads / f"qualification-{suite}.json").write_bytes(data)
+                results[suite] = {**result, "report_sha512": hashlib.sha512(data).hexdigest()}
+            catalog = {"schema": qualification.CATALOG_SCHEMA, **release, "suites": results}
         data = request.canonical_json(catalog)
         (self.downloads / qualification.CATALOG).write_bytes(data)
         self.facts["qualification_sha512"] = hashlib.sha512(data).hexdigest()
@@ -244,6 +247,33 @@ if args.print_bootstrap_sha512:
                 with self.assertRaisesRegex(evidence.EvidenceError, "differs from the review"):
                     evidence.recheck_promotion(self.snapshot, committed)
                 path.write_bytes(saved)
+
+    def test_reviewed_report_must_match_the_release_and_catalog_result(self):
+        suite = "ipad-secrets"
+        path = self.downloads / f"qualification-{suite}.json"
+        original = json.loads(path.read_bytes())
+        for field, invalid in (
+            ("schema", "unbound-result"),
+            ("suite", "room-storage-sync"),
+            ("version", "1.2.4"),
+            ("manifest_sha512", "d" * 128),
+            ("bootstrap_sha512", "e" * 128),
+            ("source_sha", "b" * 40),
+            ("mode", "development"),
+            ("passed", True),
+            ("failed", 1),
+            ("skipped", 1),
+            ("platforms", ["macos-arm64"]),
+        ):
+            with self.subTest(field=field):
+                data = request.canonical_json({**original, field: invalid})
+                path.write_bytes(data)
+                catalog = json.loads((self.downloads / qualification.CATALOG).read_bytes())
+                catalog["suites"][suite]["report_sha512"] = hashlib.sha512(data).hexdigest()
+                self.write_qualification(catalog)
+                with self.assertRaisesRegex(evidence.EvidenceError, f"reviewed {field}: {suite}"):
+                    self.verify()
+                self.assertFalse(self.snapshot.exists())
 
     def test_hosted_controller_cannot_approve_clean_install(self):
         response = self.responses[f"{self.base}/actions/runs/456/attempts/1/jobs?per_page=100"]
