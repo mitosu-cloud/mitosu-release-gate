@@ -53,7 +53,10 @@ controller remains fail-closed and authoritative.
   disallow pull-request bypass, force pushes and branch deletion. The private
   controller separately pins accepted workflow commits.
 - Each approval environment allows deployments only from `main`, uses its
-  pinned reviewer and environment ID, and disables administrator bypass.
+  pinned reviewers and environment ID, disables administrator bypass, and
+  has **Prevent self-review** enabled. Every permitted dispatcher needs at
+  least one other pinned reviewer. Set the independently approved GitHub
+  user IDs in the release policy and the corresponding GitHub environments.
 
 Never add repository secrets, private source, product artifacts, deployment
 credentials, signing credentials, or a pull-request-triggered job targeting the

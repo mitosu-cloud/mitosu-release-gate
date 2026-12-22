@@ -6,7 +6,7 @@ import json
 import time
 from unittest.mock import patch
 
-from release_gate import controller, oidc, request, review
+from release_gate import controller, oidc, request
 from release_gate.issue_recipient import issue_recipient
 from scripts import seal_oidc_authorization as sealer
 import test_oidc
@@ -62,7 +62,7 @@ def approval(case, connection, kind, facts=None):
             gate_read_token=token,
         )
         with patch.object(oidc, "_fetch_jwks", return_value=[signer.jwk]), \
-                patch.object(review, "_get", side_effect=lambda path, *_: responses[path]):
+                test_review.github_review(lambda path, *_: responses[path]):
             yield operation, inputs
     finally:
         signer.doClassCleanups()

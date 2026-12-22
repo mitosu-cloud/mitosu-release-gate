@@ -140,8 +140,13 @@ def _check_protections(policy, rule, token):
         issues.append("the approval environment must disable administrator bypass")
     rules = _objects(environment.get("protection_rules"))
     reviewer_rules = [entry for entry in rules if entry.get("type") == "required_reviewers"]
-    reviewers = _objects(reviewer_rules[0].get("reviewers")) if len(reviewer_rules) == 1 else []
+    reviewer_rule = reviewer_rules[0] if len(reviewer_rules) == 1 else {}
+    if reviewer_rule.get("prevent_self_review") is not True:
+        issues.append("the approval environment must prevent self-review")
+    reviewers = _objects(reviewer_rule.get("reviewers"))
     allowed = policy["allowed_reviewer_ids"]
+    if any(not set(allowed).difference({actor}) for actor in policy["allowed_actor_ids"]):
+        issues.append("every permitted dispatcher must have a distinct pinned reviewer")
     reviewer_ids = [_object(entry.get("reviewer")).get("id") for entry in reviewers if entry.get("type") == "User"]
     if (len(reviewers) != len(allowed) or any(type(value) is not int for value in reviewer_ids)
             or sorted(map(str, reviewer_ids)) != sorted(allowed)):
@@ -185,7 +190,7 @@ def _check_run(run, approval, request, policy, rule, branch):
         raise ReviewError("GitHub run does not match the completed first attempt of the approved workflow")
 
 
-def _reviewer(history, policy, rule):
+def _reviewer(history, policy, rule, dispatcher_id):
     approved = set()
     for review in _objects(history):
         if not any(
@@ -197,6 +202,8 @@ def _reviewer(history, policy, rule):
             raise ReviewError("GitHub records a conflicting decision for the approval environment")
         user = _object(review.get("user"))
         reviewer_id = user.get("id")
+        if user.get("type") == "User" and _id(reviewer_id, dispatcher_id):
+            raise ReviewError("The workflow dispatcher cannot approve their own run")
         if user.get("type") == "User" and type(reviewer_id) is int and str(reviewer_id) in policy["allowed_reviewer_ids"]:
             approved.add(reviewer_id)
     if len(approved) != 1:
@@ -234,7 +241,9 @@ def verify_live_review(
     base, branch = _check_protections(policy, rule, read_token)
     run_path = f"{base}/actions/runs/{approval.run_id}"
     _check_run(_get(run_path, read_token), approval, request, policy, rule, branch)
-    reviewer = _reviewer(_get(f"{run_path}/approvals", read_token, list), policy, rule)
+    reviewer = _reviewer(
+        _get(f"{run_path}/approvals", read_token, list), policy, rule, gate["actor_id"],
+    )
     _check_run(_get(run_path, read_token), approval, request, policy, rule, branch)
     if approval.expires_at <= int(time.time()):
         raise ReviewError("The approval expired while verifying its review")

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
@@ -13,6 +14,21 @@ from release_gate import request, review
 from release_gate.oidc import VerifiedOidc
 
 
+FIXTURE_REVIEWER_ID = 123456789
+
+
+@contextmanager
+def github_review(fetch, *, reviewer_ids=(FIXTURE_REVIEWER_ID,)):
+    def fixture_policy(kind):
+        policy = json.loads(review.POLICY.read_bytes())
+        policy["allowed_reviewer_ids"] = list(map(str, reviewer_ids))
+        return policy, policy["authorizations"][kind]
+
+    with patch.object(review, "_policy", side_effect=fixture_policy), \
+            patch.object(review, "_get", side_effect=fetch):
+        yield
+
+
 class ReviewTests(unittest.TestCase):
     def fixtures(self, kind, *, request_id=None, trust_sha512="d" * 128):
         policy = json.loads(review.POLICY.read_bytes())
@@ -20,7 +36,7 @@ class ReviewTests(unittest.TestCase):
         token = "fixture"
         request_id = request_id or str(uuid.uuid4())
         actor_id = int(policy["allowed_actor_ids"][0])
-        reviewer_id = int(policy["allowed_reviewer_ids"][0])
+        reviewer_id = FIXTURE_REVIEWER_ID
         environment_id = rule["environment_id"]
         environment_name = rule["environment"]
         revision = "a" * 40
@@ -73,7 +89,8 @@ class ReviewTests(unittest.TestCase):
                 **environment_ref,
                 "can_admins_bypass": False,
                 "protection_rules": [
-                    {"type": "required_reviewers", "reviewers": [{"type": "User", "reviewer": {"id": reviewer_id}}]},
+                    {"type": "required_reviewers", "prevent_self_review": True,
+                     "reviewers": [{"type": "User", "reviewer": {"id": reviewer_id}}]},
                     {"type": "branch_policy"},
                 ],
                 "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
@@ -104,7 +121,7 @@ class ReviewTests(unittest.TestCase):
         return identity, accepted, token, responses
 
     def verify(self, identity, accepted, token, responses):
-        with patch.object(review, "_get", side_effect=lambda path, *_: responses[path]):
+        with github_review(lambda path, *_: responses[path]):
             return review.verify_live_review(identity, accepted, read_token=token)
 
     def test_release_and_promotion_produce_reviewed_identity(self):
@@ -136,6 +153,47 @@ class ReviewTests(unittest.TestCase):
                 with self.assertRaisesRegex(review.ReviewError, "review by a pinned reviewer|conflicting decision"):
                     self.verify(identity, accepted, token, responses)
 
+    def test_rejects_self_approval_even_when_another_pinned_reviewer_is_available(self):
+        for kind in ("release", "promotion"):
+            with self.subTest(kind=kind):
+                identity, accepted, token, responses = self.fixtures(kind)
+                dispatcher = json.loads(accepted)["gate"]["actor_id"]
+                history = next(record for path, record in responses.items() if path.endswith("/approvals"))
+                history[0]["user"]["id"] = dispatcher
+                environment = next(item for item in responses.values() if isinstance(item, dict)
+                                   and "protection_rules" in item)
+                environment["protection_rules"][0]["reviewers"].append(
+                    {"type": "User", "reviewer": {"id": dispatcher}},
+                )
+                with github_review(lambda path, *_: responses[path],
+                                   reviewer_ids=(FIXTURE_REVIEWER_ID, dispatcher)):
+                    with self.assertRaisesRegex(review.ReviewError, "cannot approve their own run"):
+                        review.verify_live_review(identity, accepted, read_token=token)
+
+    def test_live_environment_must_prevent_self_review(self):
+        for flag in (False, None, "true"):
+            with self.subTest(flag=flag):
+                identity, accepted, token, responses = self.fixtures("promotion")
+                environment = next(item for item in responses.values() if isinstance(item, dict)
+                                   and "protection_rules" in item)
+                rule = environment["protection_rules"][0]
+                if flag is None:
+                    rule.pop("prevent_self_review")
+                else:
+                    rule["prevent_self_review"] = flag
+                with self.assertRaisesRegex(review.ReviewError, "must prevent self-review"):
+                    self.verify(identity, accepted, token, responses)
+
+    def test_policy_must_allow_a_distinct_reviewer_for_every_dispatcher(self):
+        _, accepted, token, responses = self.fixtures("release")
+        dispatcher = json.loads(accepted)["gate"]["actor_id"]
+        environment = next(item for item in responses.values() if isinstance(item, dict)
+                           and "protection_rules" in item)
+        environment["protection_rules"][0]["reviewers"][0]["reviewer"]["id"] = dispatcher
+        with github_review(lambda path, *_: responses[path], reviewer_ids=(dispatcher,)):
+            with self.assertRaisesRegex(review.ReviewError, "distinct pinned reviewer"):
+                review.verify_protections("release", read_token=token)
+
     def test_requires_completed_first_attempt_and_exact_workflow(self):
         for field, value in (("head_sha", "b" * 40), ("path", ".github/workflows/another.yml"),
                              ("head_branch", "review"), ("display_title", "different request"),
@@ -156,7 +214,7 @@ class ReviewTests(unittest.TestCase):
                 responses[path.removesuffix("/approvals")]["run_attempt"] = 2
             return responses[path]
 
-        with patch.object(review, "_get", side_effect=get), self.assertRaisesRegex(review.ReviewError, "first attempt"):
+        with github_review(get), self.assertRaisesRegex(review.ReviewError, "first attempt"):
             review.verify_live_review(identity, accepted, read_token=token)
 
     def test_requires_same_fresh_request_and_refuses_reruns_before_api_access(self):
@@ -192,7 +250,7 @@ class ReviewTests(unittest.TestCase):
                 else:
                     settings = next(item[target] for path, item in responses.items() if path.endswith("/protection"))
                 settings[key] = value
-                with patch.object(review, "_get", side_effect=lambda path, *_: responses[path]):
+                with github_review(lambda path, *_: responses[path]):
                     with self.assertRaisesRegex(review.ReviewError, error):
                         review.verify_protections("release", read_token=token)
 
