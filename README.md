@@ -281,6 +281,9 @@ credentials and signing material outside this directory and the public gate.
 The catalog uses `schema` `io.mitosu.release-qualification/v1`, `version`,
 `manifest_sha512`, `bootstrap_sha512`, and a `suites` object. The suite IDs
 and required native platforms are defined in `release_gate/qualification.py`.
+Record both native client platforms for Mac and Linux suites. The shared
+terminal suite also requires a physical iPad. Either supported architecture
+can satisfy a client platform where the suite allows alternatives.
 Each record supplies its reviewed `source_sha`, `report_sha512`,
 `mode` `signed-release`, integer counts `passed`, `failed` and `skipped`,
 and the observed native `platforms`. The catalog does not include clean

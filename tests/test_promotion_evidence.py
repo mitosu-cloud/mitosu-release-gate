@@ -149,11 +149,11 @@ if args.print_bootstrap_sha512:
         if catalog is None:
             results = {}
             release = {key: self.facts[key] for key in qualification.RELEASE_FIELDS}
-            for suite, required in qualification.SUITES.items():
+            for suite, requirements in qualification.SUITES.items():
                 result = {
                     "source_sha": "c" * 40,
                     "mode": "signed-release", "passed": 1, "failed": 0, "skipped": 0,
-                    "platforms": sorted(required or {"linux-x86-64"}),
+                    "platforms": sorted({min(group) for group in requirements}),
                 }
                 data = request.canonical_json({
                     "schema": qualification.REPORT_SCHEMA, "suite": suite, **release, **result,
@@ -233,6 +233,43 @@ if args.print_bootstrap_sha512:
                         self.assertRaisesRegex(evidence.EvidenceError, expected):
                     self.verifier("promotion", request.canonical_json(self.facts))
                 self.assertFalse(self.snapshot.exists())
+
+    def test_reviewed_catalog_requires_the_platforms_in_each_client_topology(self):
+        path = self.downloads / qualification.CATALOG
+        original = path.read_bytes()
+        for suite, platforms in (
+            ("basic-notes-sync", ["linux-x86-64"]),
+            ("mac-cloud-access", ["linux-x86-64"]),
+            ("mac-linux-notes-sync", ["macos-arm64"]),
+            ("mac-linux-notes-sync", ["linux-arm64"]),
+            ("mls-terminal-shared-pty", ["physical-ipad", "macos-arm64"]),
+            ("mls-terminal-shared-pty", ["physical-ipad", "linux-x86-64"]),
+            ("notes-client-3way-sync", ["macos-arm64"]),
+            ("notes-client-bidirectional-adds", ["macos-arm64"]),
+            ("notes-new-client-fullsync", ["linux-arm64"]),
+            ("returning-folder-sync", ["macos-arm64"]),
+            ("room-storage-sync", ["linux-x86-64"]),
+            ("tui-cross-host-sync", ["macos-arm64"]),
+        ):
+            with self.subTest(suite=suite, platforms=platforms):
+                document = json.loads(original)
+                document["suites"][suite]["platforms"] = platforms
+                self.write_qualification(document)
+                with self.assertRaisesRegex(evidence.EvidenceError, f"qualification for {suite}"):
+                    qualification.approved_reports(path.read_bytes(), self.facts)
+
+    def test_cross_platform_suite_accepts_either_supported_architecture(self):
+        path = self.downloads / qualification.CATALOG
+        document = json.loads(path.read_bytes())
+        suite = "mac-linux-notes-sync"
+        for platforms in (["macos-x86-64", "linux-arm64"], ["macos-arm64", "linux-x86-64"]):
+            with self.subTest(platforms=platforms):
+                document["suites"][suite]["platforms"] = platforms
+                self.write_qualification(document)
+                self.assertEqual(
+                    qualification.approved_reports(path.read_bytes(), self.facts)[suite]["platforms"],
+                    platforms,
+                )
 
     def test_committed_promotion_rejects_changed_qualification_bytes(self):
         with patch.object(evidence, "_get", side_effect=self.api):

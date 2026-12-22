@@ -18,24 +18,29 @@ RELEASE_FIELDS = ("version", "manifest_sha512", "bootstrap_sha512")
 RESULT_FIELDS = ("source_sha", "mode", "passed", "failed", "skipped", "platforms")
 
 # Clean installs use their dedicated GitHub workflow receipts.
-PLATFORMS = {"physical-ipad", "macos-arm64", "macos-x86-64", "linux-arm64", "linux-x86-64"}
+IPAD = frozenset({"physical-ipad"})
+MACOS = frozenset({"macos-arm64", "macos-x86-64"})
+LINUX = frozenset({"linux-arm64", "linux-x86-64"})
+PLATFORMS = IPAD | MACOS | LINUX
+
+# Each group requires at least one observed platform.
 SUITES = {
-    "basic-notes-sync": set(),
-    "hybrid-noise": {"linux-arm64", "linux-x86-64"},
-    "ipad-cloud-access": {"physical-ipad"},
-    "ipad-secrets": {"physical-ipad"},
-    "ipad-workspace-sync": {"physical-ipad"},
-    "mac-cloud-access": set(),
-    "mac-linux-notes-sync": set(),
-    "mls-terminal-shared-pty": {"physical-ipad"},
-    "notes-client-3way-sync": set(),
-    "notes-client-bidirectional-adds": set(),
-    "notes-new-client-fullsync": set(),
-    "returning-folder-sync": set(),
-    "room-storage-sync": set(),
-    "startup-backup": {"macos-arm64", "macos-x86-64"},
-    "tui-cross-host-sync": set(),
-    "tui-notes-parity": {"macos-arm64", "linux-arm64", "linux-x86-64"},
+    "basic-notes-sync": (MACOS,),
+    "hybrid-noise": ({"linux-arm64"}, {"linux-x86-64"}),
+    "ipad-cloud-access": (IPAD,),
+    "ipad-secrets": (IPAD,),
+    "ipad-workspace-sync": (IPAD,),
+    "mac-cloud-access": (MACOS,),
+    "mac-linux-notes-sync": (MACOS, LINUX),
+    "mls-terminal-shared-pty": (MACOS, LINUX, IPAD),
+    "notes-client-3way-sync": (MACOS, LINUX),
+    "notes-client-bidirectional-adds": (MACOS, LINUX),
+    "notes-new-client-fullsync": (MACOS,),
+    "returning-folder-sync": (MACOS, LINUX),
+    "room-storage-sync": (MACOS, LINUX),
+    "startup-backup": ({"macos-arm64"}, {"macos-x86-64"}),
+    "tui-cross-host-sync": (MACOS, LINUX),
+    "tui-notes-parity": ({"macos-arm64"}, {"linux-arm64"}, {"linux-x86-64"}),
 }
 
 
@@ -56,7 +61,7 @@ def approved_reports(data, promotion):
         raise EvidenceError("Expected exactly the sixteen signed suite qualification reports")
     reports = {}
     digests = set()
-    for suite, required in SUITES.items():
+    for suite, requirements in SUITES.items():
         result = results[suite]
         if not isinstance(result, dict) or set(result) != {"report_sha512", *RESULT_FIELDS}:
             raise EvidenceError(f"Invalid qualification record for {suite}")
@@ -70,7 +75,8 @@ def approved_reports(data, promotion):
                 or any(type(result[key]) is not int or result[key] != 0 for key in ("failed", "skipped"))
                 or not isinstance(platforms, list) or not platforms
                 or any(not isinstance(platform, str) or platform not in PLATFORMS for platform in platforms)
-                or len(platforms) != len(set(platforms)) or not required.issubset(platforms)):
+                or len(platforms) != len(set(platforms))
+                or any(group.isdisjoint(platforms) for group in requirements)):
             raise EvidenceError(f"Incomplete signed qualification for {suite}")
         digests.add(digest)
         reports[suite] = result
