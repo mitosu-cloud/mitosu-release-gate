@@ -135,7 +135,8 @@ unseals CMS and verifies OIDC and the live review. Its required private
 evidence callback receives the authenticated operation kind and registered
 canonical facts after review. The callback validates an exact private
 snapshot of the current build or promotion evidence and returns its
-accepted bytes.
+accepted bytes. The controller checks the same live review again after
+that callback, before it opens the database write transaction.
 
 The controller rechecks the registered operation in a SQLite write
 transaction. It commits the SHA-512 evidence digest and single-use replay

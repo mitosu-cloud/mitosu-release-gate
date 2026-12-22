@@ -156,6 +156,45 @@ class ControllerTests(unittest.TestCase):
             unseal.assert_not_called()
         self.assertEqual(self.state(database), (None, 0))
 
+    def test_rechecks_the_live_review_after_private_evidence(self):
+        database, operation, identity, inputs, _ = self.pending()
+        self.mock_crypto(identity)
+        accepted = review.ReviewedApproval(identity, 1, 2)
+        evidence = Mock(return_value=b"accepted evidence")
+
+        def read_review(*args, **kwargs):
+            if evidence.called:
+                self.assertEqual(self.state(database), (None, 0))
+            return accepted
+
+        activities = Mock()
+        activities.verify_review = Mock(side_effect=read_review)
+        activities.attach_mock(evidence, "verify_evidence")
+        with patch.object(controller, "verify_live_review", activities.verify_review):
+            self.consume(database, inputs, evidence)
+
+        self.assertEqual([call[0] for call in activities.mock_calls],
+                         ["verify_review", "verify_evidence", "verify_review"])
+        evidence.assert_called_once_with(operation.kind, operation.facts)
+        self.assertEqual(self.state(database)[1], 1)
+
+    def test_refuses_an_approval_that_changes_during_evidence_verification(self):
+        database, operation, identity, inputs, _ = self.pending("promotion")
+        self.mock_crypto(identity)
+        accepted = review.ReviewedApproval(identity, 1, 2)
+        for later, error, message in (
+            (review.ReviewError("The approval environment must disable administrator bypass"),
+             review.ReviewError, "must disable administrator bypass"),
+            (replace(accepted, reviewer_id=3), controller.ControllerError, "live review changed"),
+        ):
+            with self.subTest(later=later):
+                verify = Mock(return_value=b"accepted evidence")
+                with patch.object(controller, "verify_live_review", side_effect=[accepted, later]):
+                    with self.assertRaisesRegex(error, message):
+                        self.consume(database, inputs, verify)
+                verify.assert_called_once_with(operation.kind, operation.facts)
+                self.assertEqual(self.state(database), (None, 0))
+
     def test_rechecks_private_operation_inside_the_write_transaction(self):
         database, operation, identity, inputs, _ = self.pending()
         self.mock_crypto(identity)

@@ -155,6 +155,9 @@ def authorize_pending(
     if not isinstance(evidence, bytes) or not evidence:
         raise ControllerError("Private evidence verification did not return accepted evidence bytes")
     digest = hashlib.sha512(evidence).hexdigest()
+    # Private evidence verification may outlast the GitHub approval or protections.
+    if verify_live_review(identity, request_bytes, read_token=gate_read_token) != review:
+        raise ControllerError("The live review changed during private evidence verification")
 
     connection.execute("BEGIN IMMEDIATE")
     try:
