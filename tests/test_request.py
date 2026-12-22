@@ -161,6 +161,7 @@ class RequestTests(unittest.TestCase):
             version="0.1.0",
             manifest_sha512="c" * 128,
             bootstrap_sha512="d" * 128,
+            qualification_sha512="f" * 128,
             previous_generation=7,
             previous_bootstrap_sha512="e" * 128,
             e2e_run_ids=["11", "12", "13", "14"],
@@ -180,14 +181,16 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(request["promotion"]["e2e_run_ids"], [11, 12, 13, 14])
         self.promotion_request(e2e_run_ids=[str(i) for i in range(1, 17)])
 
-    def test_promotion_audience_binds_bootstrap_and_previous_state(self) -> None:
+    def test_promotion_audience_binds_qualification_and_previous_state(self) -> None:
         request = self.promotion_request()
         self.assertEqual(request["promotion"]["bootstrap_sha512"], "d" * 128)
+        self.assertEqual(request["promotion"]["qualification_sha512"], "f" * 128)
         self.assertEqual(request["promotion"]["previous_generation"], 7)
         self.assertEqual(request["promotion"]["previous_bootstrap_sha512"], "e" * 128)
         audience = request_audience("promotion", request_digest(request))
         for change in (
             {"manifest_sha512": "a" * 128}, {"bootstrap_sha512": "b" * 128},
+            {"qualification_sha512": "c" * 128},
             {"e2e_run_ids": ["11", "12", "13", "15"]},
             {"previous_generation": 8}, {"previous_bootstrap_sha512": "f" * 128},
         ):
@@ -199,6 +202,7 @@ class RequestTests(unittest.TestCase):
     def test_promotion_rejects_invalid_digests_and_previous_state(self) -> None:
         for change in (
             {"manifest_sha512": "c" * 64}, {"bootstrap_sha512": "d" * 64},
+            {"qualification_sha512": "f" * 64}, {"qualification_sha512": None},
             {"previous_bootstrap_sha512": "e" * 64}, {"previous_bootstrap_sha512": None},
             {"previous_generation": True}, {"previous_generation": -1}, {"previous_generation": 2**63 - 1},
         ):

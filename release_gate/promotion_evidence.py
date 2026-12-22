@@ -17,7 +17,8 @@ from zipfile import ZipFile
 
 from .build_evidence import MAIN, EvidenceError, _archive_hashes, archive_record
 from .job_evidence import INSTALL_JOBS, JOBS_PATH, check_jobs, verified_jobs
-from .oidc import SHA40, _json_object
+from .oidc import OidcError, SHA40, _json_object
+from .qualification import CATALOG, MAX_CATALOG_BYTES, MAX_REPORT_BYTES, approved_reports
 from .request import APPLE_TARGETS, INSTALL_TARGETS, RequestError, canonical_json, stable_predecessor, validate_promotion_facts
 from .review import _get, _id, _object
 
@@ -34,7 +35,7 @@ COORDINATOR_TLS = {
     "signer": "ML_DSA_87",
 }
 RECEIPT_SCHEMA = "io.mitosu.clean-install-evidence/v7"
-EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v9"
+EVIDENCE_SCHEMA = "io.mitosu.private-promotion-evidence/v10"
 REQUIRED_CHECKS = {"clean_install", "scope_identity", "initial_heartbeat", "heartbeat_after_reboot",
                    "post_quantum_ssh", "post_quantum_coordinator_tls"}
 RECEIPT_PREFIX = "clean-install-"
@@ -168,6 +169,34 @@ def _read_file(path, limit):
     if not 1 <= len(data) <= limit:
         raise EvidenceError("The evidence input has an invalid length")
     return data
+
+
+
+def _check_qualification(directory, promotion, snapshot=None):
+    """Check the reviewed catalog and report bytes, optionally retaining a private copy."""
+    try:
+        catalog = _read_file(directory / CATALOG, MAX_CATALOG_BYTES)
+        reports = approved_reports(catalog, promotion)
+        for filename, digest in reports.items():
+            report = _read_file(directory / filename, MAX_REPORT_BYTES)
+            if hashlib.sha512(report).hexdigest() != digest:
+                raise EvidenceError(f"Suite qualification report differs from the review: {filename}")
+            try:
+                _json_object(report)
+            except OidcError as error:
+                raise EvidenceError(f"Invalid qualification report JSON: {filename}") from error
+            if snapshot is not None:
+                staged = snapshot / filename
+                with staged.open("xb") as output:
+                    output.write(report)
+                staged.chmod(0o400)
+        if snapshot is not None:
+            staged_catalog = snapshot / CATALOG
+            with staged_catalog.open("xb") as output:
+                output.write(catalog)
+            staged_catalog.chmod(0o400)
+    except OSError as error:
+        raise EvidenceError("Missing or unreadable signed-suite qualification evidence") from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +337,7 @@ class PromotionEvidenceVerifier:
 
         self.snapshot.mkdir(mode=0o700)
         try:
+            _check_qualification(self.downloads, approved, self.snapshot)
             release = self.release.stage(self.snapshot, version, manifest_sha512, bootstrap_sha512)
             receipt_records = []
             for run_id in approved["e2e_run_ids"]:
@@ -361,6 +391,7 @@ def _committed_evidence(snapshot, committed_sha512):
         validate_promotion_facts(approved)
     except RequestError as error:
         raise EvidenceError(f"Invalid committed promotion facts: {error}") from error
+    _check_qualification(snapshot, approved)
     _check_installations(receipt.get("receipts"), approved["e2e_run_ids"])
     revision = receipt.get("workflow_sha")
     if not isinstance(revision, str) or not SHA40.fullmatch(revision):

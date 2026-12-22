@@ -61,6 +61,7 @@ class ReviewTests(unittest.TestCase):
         else:
             approved = request.build_promotion_request(
                 **common, manifest_sha512="c" * 128, bootstrap_sha512="d" * 128,
+                qualification_sha512="f" * 128,
                 previous_generation=0, previous_bootstrap_sha512=None, e2e_run_ids=["456", "457", "458", "459"],
             )
         accepted = request.canonical_json(approved)

@@ -244,7 +244,8 @@ The bundle verifier must report the reviewed bootstrap SHA-512 after
 verifying the ML-DSA-87 signature. Inspect the current stable state on the
 trusted origin before dispatch.
 Register and dispatch the release version, both signed SHA-512 digests,
-four to sixteen unique clean-install run IDs, and the current stable generation and bootstrap
+four to sixteen unique clean-install run IDs, the reviewed signed-suite
+qualification SHA-512, and the current stable generation and bootstrap
 SHA-512. For an empty channel, use generation zero and an empty previous
 digest. The canonical request records the empty digest as JSON null.
 These facts are bound to the OIDC audience and the private pending operation.
@@ -258,7 +259,7 @@ download directory as `<artifact-id>.zip`. A receipt has
 `bundle_key_sha512`, `bundle_signature_sha512`, `ssh`, `coordinator_tls`,
 `installation` and `checks`. Each receipt
 must match the SHA-512 of the approved ML-DSA-87 DER public key and
-the exact detached signature verified by the controller. The version 9
+the exact detached signature verified by the controller. The version 10
 private evidence records those hashes, the installation measurements,
 the SSH profile and both TLS observations. Renew the clean-machine evidence
 if the key or signature changes, even when the installer bytes stay the same.
@@ -269,6 +270,28 @@ to be true. Each approved run must supply exactly one clean-install
 receipt. The controller verifies the ZIP against the GitHub artifact
 digest and requires all four targets before committing the evidence.
 It rechecks target coverage and the approved run IDs before signing.
+
+Before dispatch, independently review the signed results for the other
+sixteen release suites against the same approved build. Put the canonical
+`suite-qualification.json` catalog and the reviewed sanitized JSON summaries
+in the private download directory. Use the filename
+`qualification-<suite>.json` for each summary. Keep screenshots, raw traces,
+credentials and signing material outside this directory and the public gate.
+
+The catalog uses `schema` `io.mitosu.release-qualification/v1`, `version`,
+`manifest_sha512`, `bootstrap_sha512`, and a `suites` object. The suite IDs
+and required native platforms are defined in `release_gate/qualification.py`.
+Each record supplies its reviewed `source_sha`, `report_sha512`,
+`mode` `signed-release`, integer counts `passed`, `failed` and `skipped`,
+and the observed native `platforms`. The catalog does not include clean
+installation, which remains covered by the four workflow receipts above.
+
+Compute `qualification_sha512` from the canonical catalog bytes, then register
+and include that exact value in the promotion dispatch. The independent
+reviewer compares the reported observations with the original run evidence,
+including the approved artifact identities and physical iPad runs. The private
+controller checks coverage, release binding and every summarized report digest
+when it records approval and again before issuing a stable promotion.
 
 The controller independently selects one payload per target from the signed
 manifest at review and again before signing. Each `installation` record

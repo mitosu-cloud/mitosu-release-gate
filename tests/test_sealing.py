@@ -152,6 +152,7 @@ class SealingTests(unittest.TestCase):
             arguments += ["--source-sha", "a" * 40, "--build-run-id", "11", "--trust-sha512", "d" * 128]
         else:
             arguments += ["--manifest-sha512", "b" * 128, "--bootstrap-sha512", "c" * 128,
+                          "--qualification-sha512", "f" * 128,
                           "--previous-generation", "8", "--previous-bootstrap-sha512", "d" * 128,
                           "--e2e-run-id", "12", "--e2e-run-id", "13",
                           "--e2e-run-id", "14", "--e2e-run-id", "15"]

@@ -140,12 +140,13 @@ def stable_predecessor(generation: int, digest: str | None) -> tuple[int, str | 
 
 def validate_promotion_facts(facts: Mapping[str, Any]) -> None:
     if (set(facts) != {"version", "manifest_sha512", "bootstrap_sha512", "e2e_run_ids",
-                       "previous_generation", "previous_bootstrap_sha512"}
+                       "previous_generation", "previous_bootstrap_sha512", "qualification_sha512"}
             or not isinstance(facts["version"], str)):
         raise RequestError("invalid promotion facts")
     _version(facts["version"])
     _sha512(facts["manifest_sha512"], "manifest digest")
     _sha512(facts["bootstrap_sha512"], "bootstrap digest")
+    _sha512(facts["qualification_sha512"], "suite qualification digest")
     stable_predecessor(facts["previous_generation"], facts["previous_bootstrap_sha512"])
     run_ids = facts["e2e_run_ids"]
     if (not isinstance(run_ids, list) or not len(INSTALL_TARGETS) <= len(run_ids) <= 16
@@ -298,6 +299,7 @@ def build_promotion_request(
     version: str,
     manifest_sha512: str,
     bootstrap_sha512: str,
+    qualification_sha512: str,
     previous_generation: int,
     previous_bootstrap_sha512: str | None,
     e2e_run_ids: Sequence[str],
@@ -312,6 +314,7 @@ def build_promotion_request(
         "version": version,
         "manifest_sha512": manifest_sha512,
         "bootstrap_sha512": bootstrap_sha512,
+        "qualification_sha512": qualification_sha512,
         "previous_generation": previous_generation,
         "previous_bootstrap_sha512": previous_bootstrap_sha512,
         "e2e_run_ids": [_positive_integer(value, "E2E run ID") for value in e2e_run_ids],
@@ -382,6 +385,7 @@ def main() -> None:
     promotion.add_argument("--version", required=True)
     promotion.add_argument("--manifest-sha512", required=True)
     promotion.add_argument("--bootstrap-sha512", required=True)
+    promotion.add_argument("--qualification-sha512", required=True)
     promotion.add_argument("--previous-generation", type=int, required=True)
     promotion.add_argument("--previous-bootstrap-sha512")
     promotion.add_argument("--e2e-run-id", action="append", required=True)
@@ -408,6 +412,7 @@ def main() -> None:
             version=arguments.version,
             manifest_sha512=arguments.manifest_sha512,
             bootstrap_sha512=arguments.bootstrap_sha512,
+            qualification_sha512=arguments.qualification_sha512,
             previous_generation=arguments.previous_generation,
             previous_bootstrap_sha512=arguments.previous_bootstrap_sha512 or None,
             e2e_run_ids=arguments.e2e_run_id,

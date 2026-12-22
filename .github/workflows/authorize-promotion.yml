@@ -16,6 +16,10 @@ on:
         description: Lowercase SHA-512 of the signed installer bootstrap
         required: true
         type: string
+      qualification_sha512:
+        description: Lowercase SHA-512 of the reviewed signed-suite qualification catalog
+        required: true
+        type: string
       previous_generation:
         description: Current stable generation from the origin inspector
         required: true
@@ -65,6 +69,7 @@ jobs:
           MITOSU_VERSION: ${{ inputs.version }}
           MITOSU_MANIFEST_SHA512: ${{ inputs.manifest_sha512 }}
           MITOSU_BOOTSTRAP_SHA512: ${{ inputs.bootstrap_sha512 }}
+          MITOSU_QUALIFICATION_SHA512: ${{ inputs.qualification_sha512 }}
           MITOSU_PREVIOUS_GENERATION: ${{ inputs.previous_generation }}
           MITOSU_PREVIOUS_BOOTSTRAP_SHA512: ${{ inputs.previous_bootstrap_sha512 }}
           MITOSU_E2E_RUN_IDS: ${{ inputs.e2e_run_ids }}
@@ -80,6 +85,7 @@ jobs:
             --version "$MITOSU_VERSION" \
             --manifest-sha512 "$MITOSU_MANIFEST_SHA512" \
             --bootstrap-sha512 "$MITOSU_BOOTSTRAP_SHA512" \
+            --qualification-sha512 "$MITOSU_QUALIFICATION_SHA512" \
             --previous-generation "$MITOSU_PREVIOUS_GENERATION" \
             --previous-bootstrap-sha512 "$MITOSU_PREVIOUS_BOOTSTRAP_SHA512" \
             "${run_arguments[@]}" \

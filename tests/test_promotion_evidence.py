@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from release_gate import controller, promotion_evidence as evidence, request
+from release_gate import controller, promotion_evidence as evidence, qualification, request
 from approval_fixture import approval
 from job_fixture import install_jobs
 
@@ -96,6 +96,7 @@ if args.print_bootstrap_sha512:
             "bootstrap_sha512": bootstrap.hexdigest(),
             "previous_generation": 0, "previous_bootstrap_sha512": None,
         }
+        self.write_qualification()
         self.bundle = evidence.PublishedRelease(self.manifest, self.bootstrap, self.proof, self.public,
                                                self.bundle_verifier)
         self.repository, self.repo_id = "fixture/clean-installs", 41
@@ -144,6 +145,23 @@ if args.print_bootstrap_sha512:
             self.write_receipt(entry, receipt)
             self.responses[f"{url}/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [entry]}
 
+    def write_qualification(self, catalog=None):
+        if catalog is None:
+            results = {}
+            for suite, required in qualification.SUITES.items():
+                data = request.canonical_json({"suite": suite, "success": True})
+                (self.downloads / f"qualification-{suite}.json").write_bytes(data)
+                results[suite] = {
+                    "source_sha": "c" * 40, "report_sha512": hashlib.sha512(data).hexdigest(),
+                    "mode": "signed-release", "passed": 1, "failed": 0, "skipped": 0,
+                    "platforms": sorted(required or {"linux-x86-64"}),
+                }
+            catalog = {key: self.facts[key] for key in ("version", "manifest_sha512", "bootstrap_sha512")}
+            catalog.update(schema=qualification.CATALOG_SCHEMA, suites=results)
+        data = request.canonical_json(catalog)
+        (self.downloads / qualification.CATALOG).write_bytes(data)
+        self.facts["qualification_sha512"] = hashlib.sha512(data).hexdigest()
+
     def sign_bundle(self):
         manifest_digest = hashlib.sha512(self.manifest.read_bytes()).digest()
         bootstrap_digest = hashlib.sha512(self.bootstrap.read_bytes()).digest()
@@ -169,6 +187,63 @@ if args.print_bootstrap_sha512:
     def verify(self):
         with patch.object(evidence, "_get", side_effect=self.api):
             return self.verifier("promotion", request.canonical_json(self.facts))
+
+    def test_promotion_refuses_missing_or_substituted_qualification_evidence(self):
+        for filename in (qualification.CATALOG, "qualification-ipad-secrets.json"):
+            path = self.downloads / filename
+            original = path.read_bytes()
+            with self.subTest(filename=filename, change="missing"):
+                path.unlink()
+                with patch.object(evidence, "_get", side_effect=self.api), \
+                        self.assertRaisesRegex(evidence.EvidenceError, "Missing or unreadable"):
+                    self.verifier("promotion", request.canonical_json(self.facts))
+                self.assertFalse(self.snapshot.exists())
+            with self.subTest(filename=filename, change="substituted"):
+                path.write_bytes(original + b"\n")
+                with patch.object(evidence, "_get", side_effect=self.api), \
+                        self.assertRaisesRegex(evidence.EvidenceError, "differs from the review"):
+                    self.verifier("promotion", request.canonical_json(self.facts))
+                self.assertFalse(self.snapshot.exists())
+            path.write_bytes(original)
+
+    def test_reviewed_catalog_still_requires_every_signed_suite_and_platform(self):
+        name = qualification.CATALOG
+        original = (self.downloads / name).read_bytes()
+        for invalid, expected in (
+            (lambda doc: doc["suites"].pop("startup-backup"), "sixteen signed suite"),
+            (lambda doc: doc.update(version="1.2.4"), "approved release"),
+            (lambda doc: doc["suites"]["ipad-secrets"].update(platforms=["macos-arm64"]), "ipad-secrets"),
+            (lambda doc: doc["suites"]["hybrid-noise"].update(platforms=["linux-arm64"]), "hybrid-noise"),
+            (lambda doc: doc["suites"]["room-storage-sync"].update(mode="development"), "room-storage-sync"),
+            (lambda doc: doc["suites"]["startup-backup"].update(skipped=1), "startup-backup"),
+            (lambda doc: doc["suites"]["tui-notes-parity"].update(platforms=["macos-arm64", "linux-x86-64"]),
+             "tui-notes-parity"),
+            (lambda doc: doc["suites"]["startup-backup"].update(passed=True), "startup-backup"),
+            (lambda doc: doc["suites"]["ipad-secrets"].update(
+                report_sha512=doc["suites"]["ipad-cloud-access"]["report_sha512"]), "ipad-secrets"),
+        ):
+            with self.subTest(expected=expected):
+                document = json.loads(original)
+                invalid(document)
+                self.write_qualification(document)
+                with patch.object(evidence, "_get", side_effect=self.api), \
+                        self.assertRaisesRegex(evidence.EvidenceError, expected):
+                    self.verifier("promotion", request.canonical_json(self.facts))
+                self.assertFalse(self.snapshot.exists())
+
+    def test_committed_promotion_rejects_changed_qualification_bytes(self):
+        with patch.object(evidence, "_get", side_effect=self.api):
+            receipt = self.verifier("promotion", request.canonical_json(self.facts))
+        committed = hashlib.sha512(receipt).hexdigest()
+        for filename in (qualification.CATALOG, "qualification-ipad-secrets.json"):
+            with self.subTest(filename=filename):
+                path = self.snapshot / filename
+                saved = path.read_bytes()
+                path.chmod(0o600)
+                path.write_bytes(saved + b"\n")
+                with self.assertRaisesRegex(evidence.EvidenceError, "differs from the review"):
+                    evidence.recheck_promotion(self.snapshot, committed)
+                path.write_bytes(saved)
 
     def test_hosted_controller_cannot_approve_clean_install(self):
         response = self.responses[f"{self.base}/actions/runs/456/attempts/1/jobs?per_page=100"]
@@ -302,6 +377,7 @@ if args.print_bootstrap_sha512:
     def test_valid_signature_on_a_manifest_without_payloads_cannot_authorize_promotion(self):
         self.manifest.write_bytes(f"MITOSU_INSTALL_RELEASE_V2\nversion\t{self.version}\n".encode())
         self.facts["manifest_sha512"] = hashlib.sha512(self.manifest.read_bytes()).hexdigest()
+        self.write_qualification()
         self.sign_bundle()
         for run_id in self.facts["e2e_run_ids"]:
             entry, = self.catalog(run_id)

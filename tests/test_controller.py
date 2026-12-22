@@ -142,7 +142,8 @@ class ControllerTests(unittest.TestCase):
         public = json.loads(inputs["request_bytes"])
         facts = public["promotion"]
         with patch.object(controller, "unseal_for_pending_request") as unseal:
-            for change in ({"previous_generation": 1}, {"bootstrap_sha512": "f" * 128}):
+            for change in ({"previous_generation": 1}, {"bootstrap_sha512": "f" * 128},
+                           {"qualification_sha512": "9" * 128}):
                 given = public | {"promotion": facts | change}
                 with self.assertRaisesRegex(controller.ControllerError, "differs from the private dispatch"):
                     self.consume(database, inputs | {"request_bytes": request.canonical_json(given)}, Mock())
