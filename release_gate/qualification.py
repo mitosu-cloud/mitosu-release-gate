@@ -9,11 +9,17 @@ from .request import canonical_json
 
 
 CATALOG = "suite-qualification.json"
-CATALOG_SCHEMA = "io.mitosu.release-qualification/v1"
-REPORT_SCHEMA = "io.mitosu.release-qualification-report/v1"
+CATALOG_SCHEMA = "io.mitosu.release-qualification/v2"
+TESTFLIGHT_RECEIPT = "testflight-release.json"
+MAX_TESTFLIGHT_RECEIPT_BYTES = 8192
+IPAD_BUNDLE = "io.mitosu.app.ipad"
+REPORT_SCHEMA = "io.mitosu.release-qualification-report/v2"
 MAX_CATALOG_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 512 * 1024
 SHA512 = re.compile(r"[0-9a-f]{128}")
+DELIVERY_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+TESTFLIGHT_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]{0,127}")
+BUILD_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+){0,2}")
 RELEASE_FIELDS = ("version", "manifest_sha512", "bootstrap_sha512")
 RESULT_FIELDS = ("source_sha", "mode", "passed", "failed", "skipped", "platforms")
 
@@ -44,18 +50,25 @@ SUITES = {
 }
 
 
+def _sha512(value):
+    return isinstance(value, str) and SHA512.fullmatch(value) is not None and value != "0" * 128
+
+
 def approved_reports(data, promotion):
-    """Return the reviewed result and report digest for each required suite."""
+    """Return the approved suite records and TestFlight receipt digest."""
     if hashlib.sha512(data).hexdigest() != promotion["qualification_sha512"]:
         raise EvidenceError("Suite qualification catalog differs from the reviewed promotion")
     try:
         document = _json_object(data)
     except OidcError as error:
         raise EvidenceError("Invalid suite qualification catalog") from error
-    if (set(document) != {"schema", "suites", *RELEASE_FIELDS}
+    if (set(document) != {"schema", "suites", "ipad_delivery_sha512", *RELEASE_FIELDS}
             or document["schema"] != CATALOG_SCHEMA or canonical_json(document) != data
             or any(document[key] != promotion[key] for key in RELEASE_FIELDS)):
         raise EvidenceError("Suite qualification must identify the approved release")
+    delivery = document["ipad_delivery_sha512"]
+    if not _sha512(delivery):
+        raise EvidenceError("Expected the reviewed TestFlight delivery receipt digest")
     results = document["suites"]
     if not isinstance(results, dict) or results.keys() != SUITES.keys():
         raise EvidenceError("Expected exactly the sixteen signed suite qualification reports")
@@ -69,7 +82,7 @@ def approved_reports(data, promotion):
         digest = result["report_sha512"]
         platforms = result["platforms"]
         if (not isinstance(source, str) or not SHA40.fullmatch(source) or source == "0" * 40
-                or not isinstance(digest, str) or not SHA512.fullmatch(digest) or digest == "0" * 128
+                or not _sha512(digest)
                 or digest in digests or result["mode"] != "signed-release"
                 or type(result["passed"]) is not int or result["passed"] <= 0
                 or any(type(result[key]) is not int or result[key] != 0 for key in ("failed", "skipped"))
@@ -80,10 +93,45 @@ def approved_reports(data, promotion):
             raise EvidenceError(f"Incomplete signed qualification for {suite}")
         digests.add(digest)
         reports[suite] = result
-    return reports
+    return reports, delivery
 
 
-def verify_report(data, suite, result, promotion):
+def verify_testflight_receipt(data, approved_sha512):
+    """Identify the TestFlight build from the reviewed publication's receipt."""
+    if hashlib.sha512(data).hexdigest() != approved_sha512:
+        raise EvidenceError("TestFlight delivery receipt differs from the review")
+    try:
+        receipt = _json_object(data)
+    except OidcError as error:
+        raise EvidenceError("Invalid TestFlight delivery receipt JSON") from error
+    info = receipt.get("build_info")
+    app_id, build_id, group_id = (receipt.get(key) for key in ("app_id", "build_id", "group_id"))
+    delivery_id = receipt.get("delivery_id")
+    if (type(receipt.get("schema")) is not int or receipt["schema"] != 1
+            or not isinstance(app_id, str) or not re.fullmatch(r"[0-9]{1,20}", app_id)
+            or any(not isinstance(value, str) or not TESTFLIGHT_ID.fullmatch(value) for value in (build_id, group_id))
+            or not isinstance(delivery_id, str) or not DELIVERY_ID.fullmatch(delivery_id)
+            or not _sha512(receipt.get("release_proof_sha512"))
+            or receipt.get("processing_state") != "VALID"
+            or receipt.get("internal_build_state") not in ("READY_FOR_BETA_TESTING", "IN_BETA_TESTING")
+            or receipt.get("group_assignment") != "verified"
+            or receipt.get("url") != f"https://appstoreconnect.apple.com/apps/{app_id}/testflight/ios/{build_id}"
+            or not isinstance(info, dict)
+            or not isinstance(info.get("version"), str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", info["version"])
+            or not isinstance(info.get("build_number"), str) or not BUILD_NUMBER.fullmatch(info["build_number"])):
+        raise EvidenceError("Expected a processed TestFlight delivery to the reviewed internal group")
+    return {
+        "distribution": "testflight",
+        "bundle_id": IPAD_BUNDLE,
+        "build_id": build_id,
+        "version": info["version"],
+        "build_number": info["build_number"],
+        "delivery_sha512": approved_sha512,
+        "release_proof_sha512": receipt["release_proof_sha512"],
+    }
+
+
+def verify_report(data, suite, result, promotion, ipad):
     """Match a signed-suite summary to the reviewed release and result."""
     if hashlib.sha512(data).hexdigest() != result["report_sha512"]:
         raise EvidenceError(f"Suite qualification report differs from the review: {suite}")
@@ -101,3 +149,5 @@ def verify_report(data, suite, result, promotion):
         observed = document.get(field)
         if type(observed) is not type(value) or observed != value:
             raise EvidenceError(f"Suite qualification report disagrees with the reviewed {field}: {suite}")
+    if not IPAD.isdisjoint(result["platforms"]) and document.get("ipad_testflight") != ipad:
+        raise EvidenceError(f"Physical iPad report does not identify the reviewed TestFlight build: {suite}")

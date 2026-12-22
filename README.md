@@ -275,11 +275,17 @@ Before dispatch, independently review the signed results for the other
 sixteen release suites against the same approved build. Put the canonical
 `suite-qualification.json` catalog and the reviewed sanitized JSON summaries
 in the private download directory. Use the filename
-`qualification-<suite>.json` for each summary. Keep screenshots, raw traces,
-credentials and signing material outside this directory and the public gate.
+`qualification-<suite>.json` for each summary. Include the original
+`testflight-release.json` from the reviewed Mitosu publication job. The
+controller checks the delivery UUID, release proof digest, App Store Connect
+build and successful internal group assignment from that receipt. Keep
+screenshots, raw traces, credentials and signing material outside this
+directory and the public gate.
 
-The catalog uses `schema` `io.mitosu.release-qualification/v1`, `version`,
-`manifest_sha512`, `bootstrap_sha512`, and a `suites` object. The suite IDs
+The catalog uses `schema` `io.mitosu.release-qualification/v2`, `version`,
+`manifest_sha512`, `bootstrap_sha512`, `ipad_delivery_sha512`, and a `suites`
+object. Compute `ipad_delivery_sha512` from the original TestFlight receipt
+bytes. The suite IDs
 and required native platforms are defined in `release_gate/qualification.py`.
 Record both native client platforms for Mac and Linux suites. The shared
 terminal suite also requires a physical iPad. Either supported architecture
@@ -289,13 +295,23 @@ Each record supplies its reviewed `source_sha`, `report_sha512`,
 and the observed native `platforms`. The catalog does not include clean
 installation, which remains covered by the four workflow receipts above.
 
-Each summary uses `schema` `io.mitosu.release-qualification-report/v1`
+Each summary uses `schema` `io.mitosu.release-qualification-report/v2`
 and names its `suite`. Include the same `version`, `manifest_sha512`, and
 `bootstrap_sha512` as the promotion request. Copy the observed `source_sha`,
 `mode`, integer counts, and ordered platform list from the reviewed
 summary into the catalog entry. The controller compares these fields in
 addition to checking the summary's SHA-512 digest. Suite-specific observations
 can accompany the required fields.
+
+Every summary with a `physical-ipad` result includes an `ipad_testflight`
+object. Record the observed installed bundle ID, marketing version and
+build number in `bundle_id`, `version` and `build_number`. Set `distribution`
+to `testflight` for an installation from the approved internal group.
+Include `build_id` and `release_proof_sha512` from the original publication
+receipt and its exact SHA-512 as `delivery_sha512`. The controller compares
+this object against that receipt for all four suites. The reviewer checks
+the installation and execution on the physical device in the original run
+evidence before approving the catalog.
 
 Compute `qualification_sha512` from the canonical catalog bytes, then register
 and include that exact value in the promotion dispatch. The independent

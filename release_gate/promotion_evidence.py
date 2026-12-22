@@ -18,7 +18,10 @@ from zipfile import ZipFile
 from .build_evidence import MAIN, EvidenceError, _archive_hashes, archive_record
 from .job_evidence import INSTALL_JOBS, JOBS_PATH, check_jobs, verified_jobs
 from .oidc import SHA40, _json_object
-from .qualification import CATALOG, MAX_CATALOG_BYTES, MAX_REPORT_BYTES, approved_reports, verify_report
+from .qualification import (
+    CATALOG, MAX_CATALOG_BYTES, MAX_REPORT_BYTES, MAX_TESTFLIGHT_RECEIPT_BYTES, TESTFLIGHT_RECEIPT,
+    approved_reports, verify_report, verify_testflight_receipt,
+)
 from .request import APPLE_TARGETS, INSTALL_TARGETS, RequestError, canonical_json, stable_predecessor, validate_promotion_facts
 from .review import _get, _id, _object
 
@@ -176,21 +179,24 @@ def _check_qualification(directory, promotion, snapshot=None):
     """Check the reviewed catalog and report bytes, optionally retaining a private copy."""
     try:
         catalog = _read_file(directory / CATALOG, MAX_CATALOG_BYTES)
-        reports = approved_reports(catalog, promotion)
+        reports, delivery_sha512 = approved_reports(catalog, promotion)
+        delivery = _read_file(directory / TESTFLIGHT_RECEIPT, MAX_TESTFLIGHT_RECEIPT_BYTES)
+        ipad = verify_testflight_receipt(delivery, delivery_sha512)
         for suite, result in reports.items():
             filename = f"qualification-{suite}.json"
             report = _read_file(directory / filename, MAX_REPORT_BYTES)
-            verify_report(report, suite, result, promotion)
+            verify_report(report, suite, result, promotion, ipad)
             if snapshot is not None:
                 staged = snapshot / filename
                 with staged.open("xb") as output:
                     output.write(report)
                 staged.chmod(0o400)
         if snapshot is not None:
-            staged_catalog = snapshot / CATALOG
-            with staged_catalog.open("xb") as output:
-                output.write(catalog)
-            staged_catalog.chmod(0o400)
+            for filename, source in ((CATALOG, catalog), (TESTFLIGHT_RECEIPT, delivery)):
+                staged = snapshot / filename
+                with staged.open("xb") as output:
+                    output.write(source)
+                staged.chmod(0o400)
     except OSError as error:
         raise EvidenceError("Missing or unreadable signed-suite qualification evidence") from error
 

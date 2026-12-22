@@ -149,18 +149,41 @@ if args.print_bootstrap_sha512:
         if catalog is None:
             results = {}
             release = {key: self.facts[key] for key in qualification.RELEASE_FIELDS}
+            build = "4c7641e0-149f-401c-b751-a0fff5599717"
+            delivery = request.canonical_json({
+                "schema": 1,
+                "delivery_id": "c40cbf6e-ee93-440d-ba32-4731d5968cb7",
+                "release_proof_sha512": "d" * 128,
+                "build_info": {"version": "0.1.0", "build_number": "20261222.2.1", "build_date": "2026-12-22T19:00:00Z"},
+                "app_id": "1234567890",
+                "group_id": "internal-group",
+                "build_id": build,
+                "processing_state": "VALID",
+                "internal_build_state": "READY_FOR_BETA_TESTING",
+                "group_assignment": "verified",
+                "url": f"https://appstoreconnect.apple.com/apps/1234567890/testflight/ios/{build}",
+            })
+            (self.downloads / qualification.TESTFLIGHT_RECEIPT).write_bytes(delivery)
+            delivery_sha512 = hashlib.sha512(delivery).hexdigest()
+            ipad = {
+                "distribution": "testflight", "bundle_id": "io.mitosu.app.ipad",
+                "version": "0.1.0", "build_number": "20261222.2.1", "build_id": build,
+                "delivery_sha512": delivery_sha512, "release_proof_sha512": "d" * 128,
+            }
             for suite, requirements in qualification.SUITES.items():
                 result = {
                     "source_sha": "c" * 40,
                     "mode": "signed-release", "passed": 1, "failed": 0, "skipped": 0,
                     "platforms": sorted({min(group) for group in requirements}),
                 }
-                data = request.canonical_json({
-                    "schema": qualification.REPORT_SCHEMA, "suite": suite, **release, **result,
-                })
+                document = {"schema": qualification.REPORT_SCHEMA, "suite": suite, **release, **result}
+                if "physical-ipad" in result["platforms"]:
+                    document["ipad_testflight"] = ipad
+                data = request.canonical_json(document)
                 (self.downloads / f"qualification-{suite}.json").write_bytes(data)
                 results[suite] = {**result, "report_sha512": hashlib.sha512(data).hexdigest()}
-            catalog = {"schema": qualification.CATALOG_SCHEMA, **release, "suites": results}
+            catalog = {"schema": qualification.CATALOG_SCHEMA, **release,
+                       "ipad_delivery_sha512": delivery_sha512, "suites": results}
         data = request.canonical_json(catalog)
         (self.downloads / qualification.CATALOG).write_bytes(data)
         self.facts["qualification_sha512"] = hashlib.sha512(data).hexdigest()
@@ -192,7 +215,7 @@ if args.print_bootstrap_sha512:
             return self.verifier("promotion", request.canonical_json(self.facts))
 
     def test_promotion_refuses_missing_or_substituted_qualification_evidence(self):
-        for filename in (qualification.CATALOG, "qualification-ipad-secrets.json"):
+        for filename in (qualification.CATALOG, qualification.TESTFLIGHT_RECEIPT, "qualification-ipad-secrets.json"):
             path = self.downloads / filename
             original = path.read_bytes()
             with self.subTest(filename=filename, change="missing"):
@@ -266,16 +289,14 @@ if args.print_bootstrap_sha512:
             with self.subTest(platforms=platforms):
                 document["suites"][suite]["platforms"] = platforms
                 self.write_qualification(document)
-                self.assertEqual(
-                    qualification.approved_reports(path.read_bytes(), self.facts)[suite]["platforms"],
-                    platforms,
-                )
+                reports, _ = qualification.approved_reports(path.read_bytes(), self.facts)
+                self.assertEqual(reports[suite]["platforms"], platforms)
 
     def test_committed_promotion_rejects_changed_qualification_bytes(self):
         with patch.object(evidence, "_get", side_effect=self.api):
             receipt = self.verifier("promotion", request.canonical_json(self.facts))
         committed = hashlib.sha512(receipt).hexdigest()
-        for filename in (qualification.CATALOG, "qualification-ipad-secrets.json"):
+        for filename in (qualification.CATALOG, qualification.TESTFLIGHT_RECEIPT, "qualification-ipad-secrets.json"):
             with self.subTest(filename=filename):
                 path = self.snapshot / filename
                 saved = path.read_bytes()
@@ -309,6 +330,46 @@ if args.print_bootstrap_sha512:
                 catalog["suites"][suite]["report_sha512"] = hashlib.sha512(data).hexdigest()
                 self.write_qualification(catalog)
                 with self.assertRaisesRegex(evidence.EvidenceError, f"reviewed {field}: {suite}"):
+                    self.verify()
+                self.assertFalse(self.snapshot.exists())
+
+    def test_physical_ipad_reports_must_name_the_approved_testflight_install(self):
+        original_catalog = (self.downloads / qualification.CATALOG).read_bytes()
+        for suite in ("ipad-cloud-access", "ipad-secrets", "ipad-workspace-sync", "mls-terminal-shared-pty"):
+            path = self.downloads / f"qualification-{suite}.json"
+            original = path.read_bytes()
+            for changes in (None, {"distribution": "development-fixture"}, {"bundle_id": "io.mitosu.fixture"},
+                            {"build_number": "20261222.2.2"}, {"delivery_sha512": "b" * 128},
+                            {"release_proof_sha512": "b" * 128}):
+                with self.subTest(suite=suite, changes=changes):
+                    report = json.loads(original)
+                    if changes is None:
+                        del report["ipad_testflight"]
+                    else:
+                        report["ipad_testflight"].update(changes)
+                    data = request.canonical_json(report)
+                    path.write_bytes(data)
+                    catalog = json.loads(original_catalog)
+                    catalog["suites"][suite]["report_sha512"] = hashlib.sha512(data).hexdigest()
+                    self.write_qualification(catalog)
+                    with self.assertRaisesRegex(evidence.EvidenceError, f"reviewed TestFlight build: {suite}"):
+                        self.verify()
+                    self.assertFalse(self.snapshot.exists())
+            path.write_bytes(original)
+
+    def test_reviewed_digest_cannot_substitute_an_incomplete_testflight_delivery(self):
+        path = self.downloads / qualification.TESTFLIGHT_RECEIPT
+        original = path.read_bytes()
+        catalog = json.loads((self.downloads / qualification.CATALOG).read_bytes())
+        for changes in ({"schema": True}, {"processing_state": "PROCESSING"}, {"group_assignment": "pending"},
+                        {"internal_build_state": "EXPIRED"}, {"release_proof_sha512": "0" * 128},
+                        {"delivery_id": "missing"}, {"build_id": "different-build"}):
+            with self.subTest(changes=changes):
+                data = request.canonical_json(json.loads(original) | changes)
+                path.write_bytes(data)
+                catalog["ipad_delivery_sha512"] = hashlib.sha512(data).hexdigest()
+                self.write_qualification(catalog)
+                with self.assertRaisesRegex(evidence.EvidenceError, "processed TestFlight delivery"):
                     self.verify()
                 self.assertFalse(self.snapshot.exists())
 
