@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 from dataclasses import dataclass, field
 import hashlib
@@ -13,16 +14,21 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 from zipfile import ZipFile
 
 from .build_evidence import MAIN, EvidenceError, _archive_hashes, archive_record
 from .job_evidence import INSTALL_JOBS, JOBS_PATH, check_jobs, verified_jobs
-from .oidc import SHA40, _json_object
+from .oidc import OidcError, SHA40, _json_object
 from .qualification import (
-    CATALOG, MAX_CATALOG_BYTES, MAX_REPORT_BYTES, MAX_TESTFLIGHT_RECEIPT_BYTES, TESTFLIGHT_RECEIPT,
+    CATALOG, CATALOG_SCHEMA, MAX_CATALOG_BYTES, MAX_REPORT_BYTES, MAX_TESTFLIGHT_RECEIPT_BYTES,
+    RESULT_FIELDS, SUITES, TESTFLIGHT_RECEIPT,
     approved_reports, verify_report, verify_testflight_receipt,
 )
-from .request import APPLE_TARGETS, INSTALL_TARGETS, RequestError, canonical_json, stable_predecessor, validate_promotion_facts
+from .request import (
+    APPLE_TARGETS, INSTALL_TARGETS, RequestError, _sha512, _version, canonical_json,
+    stable_predecessor, validate_promotion_facts,
+)
 from .review import _get, _id, _object
 
 
@@ -199,6 +205,59 @@ def _check_qualification(directory, promotion, snapshot=None):
                 staged.chmod(0o400)
     except OSError as error:
         raise EvidenceError("Missing or unreadable signed-suite qualification evidence") from error
+
+
+def build_qualification_catalog(directory, version, manifest_sha512, bootstrap_sha512):
+    """Build an unsigned catalog from the original, sanitized suite reports."""
+    release = {
+        "version": _version(version),
+        "manifest_sha512": _sha512(manifest_sha512, "manifest digest"),
+        "bootstrap_sha512": _sha512(bootstrap_sha512, "bootstrap digest"),
+    }
+    delivery = _read_file(directory / TESTFLIGHT_RECEIPT, MAX_TESTFLIGHT_RECEIPT_BYTES)
+    delivery_sha512 = hashlib.sha512(delivery).hexdigest()
+    ipad = verify_testflight_receipt(delivery, delivery_sha512)
+    records = {}
+    files = {}
+    for suite in SUITES:
+        data = _read_file(directory / f"qualification-{suite}.json", MAX_REPORT_BYTES)
+        try:
+            document = _json_object(data)
+        except OidcError as error:
+            raise EvidenceError(f"Invalid qualification report JSON: {suite}") from error
+        records[suite] = {field: document.get(field) for field in RESULT_FIELDS}
+        records[suite]["report_sha512"] = hashlib.sha512(data).hexdigest()
+        files[suite] = data
+    catalog = canonical_json({
+        "schema": CATALOG_SCHEMA, **release, "ipad_delivery_sha512": delivery_sha512, "suites": records,
+    })
+    if len(catalog) > MAX_CATALOG_BYTES:
+        raise EvidenceError("Suite qualification catalog exceeds the evidence size limit")
+    promotion = {**release, "qualification_sha512": hashlib.sha512(catalog).hexdigest()}
+    approved, _ = approved_reports(catalog, promotion)
+    for suite, record in approved.items():
+        verify_report(files[suite], suite, record, promotion, ipad)
+    return catalog, promotion["qualification_sha512"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build the signed-suite catalog for independent review.")
+    parser.add_argument("directory", type=Path, help="private directory containing the sanitized reports")
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--manifest-sha512", required=True)
+    parser.add_argument("--bootstrap-sha512", required=True)
+    args = parser.parse_args()
+    try:
+        catalog, digest = build_qualification_catalog(
+            args.directory, args.version, args.manifest_sha512, args.bootstrap_sha512,
+        )
+        with tempfile.NamedTemporaryFile(dir=args.directory) as staged:
+            staged.write(catalog)
+            staged.flush()
+            os.link(staged.name, args.directory / CATALOG)
+    except (EvidenceError, RequestError, OSError) as error:
+        parser.exit(1, f"{error}\n")
+    print(digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,3 +559,7 @@ def issue_committed_promotion(
             connection.execute("ROLLBACK")
         raise
     return result
+
+
+if __name__ == "__main__":
+    main()

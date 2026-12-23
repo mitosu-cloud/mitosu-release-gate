@@ -271,10 +271,8 @@ receipt. The controller verifies the ZIP against the GitHub artifact
 digest and requires all four targets before committing the evidence.
 It rechecks target coverage and the approved run IDs before signing.
 
-Before dispatch, independently review the signed results for the other
-sixteen release suites against the same approved build. Put the canonical
-`suite-qualification.json` catalog and the reviewed sanitized JSON summaries
-in the private download directory. Use the filename
+Before dispatch, collect the sanitized JSON summaries for the other sixteen
+release suites in the private download directory. Use the filename
 `qualification-<suite>.json` for each summary. Include the original
 `testflight-release.json` from the reviewed Mitosu publication job. The
 controller checks the delivery UUID, release proof digest, App Store Connect
@@ -320,9 +318,22 @@ this object against that receipt for all four suites. The reviewer checks
 the installation and execution on the physical device in the original run
 evidence before approving the catalog.
 
-Compute `qualification_sha512` from the canonical catalog bytes, then register
-and include that exact value in the promotion dispatch. The independent
-reviewer compares the reported observations with the original run evidence,
+From a checkout of the release gate, supply the version and SHA-512 digests of
+the approved installer manifest and bootstrap to build the catalog.
+
+```bash
+python3 -m release_gate.promotion_evidence "$private_downloads" \
+  --version "$release_version" \
+  --manifest-sha512 "$manifest_sha512" \
+  --bootstrap-sha512 "$bootstrap_sha512"
+```
+
+The command verifies the 16 summaries and original TestFlight receipt using the
+controller's validation rules, creates `suite-qualification.json` with private
+permissions, and prints its SHA-512. An existing catalog is preserved.
+Register the printed digest as `qualification_sha512` for the promotion
+dispatch after independent review. The reviewer compares the reported
+observations with the original run evidence,
 including the approved artifact identities and physical iPad runs. The private
 controller checks coverage, release binding and every summarized report digest
 when it records approval and again before issuing a stable promotion.

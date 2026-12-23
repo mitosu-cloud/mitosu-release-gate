@@ -259,6 +259,45 @@ if args.print_bootstrap_sha512:
                 self.assertFalse(self.snapshot.exists())
             path.write_bytes(original)
 
+    def test_qualification_command_creates_exact_catalog_and_preserves_existing_review(self):
+        catalog = self.downloads / qualification.CATALOG
+        expected = catalog.read_bytes()
+        catalog.unlink()
+        command = [
+            sys.executable, "-m", "release_gate.promotion_evidence", str(self.downloads),
+            "--version", self.facts["version"],
+            "--manifest-sha512", self.facts["manifest_sha512"],
+            "--bootstrap-sha512", self.facts["bootstrap_sha512"],
+        ]
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), self.facts["qualification_sha512"])
+        self.assertEqual(catalog.read_bytes(), expected)
+        self.assertEqual(catalog.stat().st_mode & 0o777, 0o600)
+        evidence._check_qualification(self.downloads, self.facts)
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(catalog.read_bytes(), expected)
+
+    def test_qualification_builder_rejects_incomplete_or_mismatched_reports(self):
+        path = self.downloads / "qualification-ipad-cloud-access.json"
+        original = path.read_bytes()
+        report = json.loads(original)
+        release = [self.facts[key] for key in qualification.RELEASE_FIELDS]
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            evidence.build_qualification_catalog(self.downloads, *release)
+        for change in (
+            {"skipped": 1},
+            {"manifest_sha512": "1" * 128},
+            {"ipad_testflight": {}},
+            {"cloud_access": {}},
+        ):
+            with self.subTest(change=list(change)):
+                path.write_bytes(request.canonical_json(report | change))
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence.build_qualification_catalog(self.downloads, *release)
+
     def test_reviewed_catalog_still_requires_every_signed_suite_and_platform(self):
         name = qualification.CATALOG
         original = (self.downloads / name).read_bytes()
