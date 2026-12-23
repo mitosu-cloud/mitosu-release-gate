@@ -33,6 +33,9 @@ CLOUD_TLS = {"protocol": "TLSv1_3", "group": "X25519MLKEM768",
              "signer": "ML_DSA_87", "cipher": "TLS13_AES_256_GCM_SHA384"}
 LINUX_TERMINAL_TARGETS = {"linux-arm64": "aarch64-unknown-linux-gnu",
                           "linux-x86-64": "x86_64-unknown-linux-gnu"}
+RUNNER_PLATFORMS = {"linux-arm64": "aarch64", "linux-x86-64": "x86_64"}
+RUNNER_REPORT_SCHEMA = "io.mitosu.hybrid-noise-runner/v1"
+RUNNER_TRANSPORT = "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s"
 
 # Each group requires at least one observed platform.
 SUITES = {
@@ -179,6 +182,40 @@ def _check_cloud_access(result, suite, platforms, ipad):
         raise EvidenceError(problem) from error
 
 
+def _check_runner_reports(reports):
+    problem = "Missing or inconsistent signed runner evidence: hybrid-noise"
+    if not isinstance(reports, dict) or reports.keys() != RUNNER_PLATFORMS.keys():
+        raise EvidenceError(problem)
+    shared_inputs = set()
+    sha256_digests = set()
+    sha512_digests = set()
+    for platform, architecture in RUNNER_PLATFORMS.items():
+        report = reports[platform]
+        if not isinstance(report, dict):
+            raise EvidenceError(problem)
+        index = report.get("image_index_digest")
+        sha256 = report.get("executable_sha256")
+        sha512 = report.get("executable_sha512")
+        lock = report.get("lock_sha512")
+        descriptor = report.get("descriptor_sha512")
+        trips = report.get("encrypted_round_trips")
+        if (report.get("schema") != RUNNER_REPORT_SCHEMA or report.get("platform") != f"linux/{architecture}"
+                or report.get("architecture") != architecture or report.get("transport") != RUNNER_TRANSPORT
+                or type(trips) is not int or trips < 260
+                or report.get("rejected_mismatches") != ["psk", "identity", "channel"]
+                or not isinstance(index, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", index)
+                or index == "sha256:" + "0" * 64
+                or not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+                or sha256 == "0" * 64 or not all(_sha512(digest) for digest in (sha512, lock, descriptor))):
+            raise EvidenceError(problem)
+        shared_inputs.add((index, lock, descriptor))
+        sha256_digests.add(sha256)
+        sha512_digests.add(sha512)
+    if (len(shared_inputs) != 1 or len(sha256_digests) != len(RUNNER_PLATFORMS)
+            or len(sha512_digests) != len(RUNNER_PLATFORMS)):
+        raise EvidenceError(problem)
+
+
 def verify_report(data, suite, result, promotion, ipad):
     """Match a signed-suite summary to the reviewed release and result."""
     if hashlib.sha512(data).hexdigest() != result["report_sha512"]:
@@ -201,3 +238,5 @@ def verify_report(data, suite, result, promotion, ipad):
         raise EvidenceError(f"Physical iPad report does not identify the reviewed TestFlight build: {suite}")
     if suite in CLOUD_ACCESS:
         _check_cloud_access(document.get("cloud_access"), suite, result["platforms"], ipad)
+    if suite == "hybrid-noise":
+        _check_runner_reports(document.get("runner_reports"))

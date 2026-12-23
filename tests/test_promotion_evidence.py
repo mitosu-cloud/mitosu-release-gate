@@ -181,6 +181,18 @@ if args.print_bootstrap_sha512:
                     document["ipad_testflight"] = ipad
                 if suite in qualification.CLOUD_ACCESS:
                     document["cloud_access"] = self.cloud_access(result["platforms"], ipad)
+                if suite == "hybrid-noise":
+                    document["runner_reports"] = {
+                        platform: {
+                            "schema": qualification.RUNNER_REPORT_SCHEMA, "platform": f"linux/{architecture}",
+                            "architecture": architecture, "transport": qualification.RUNNER_TRANSPORT,
+                            "encrypted_round_trips": 260, "rejected_mismatches": ["psk", "identity", "channel"],
+                            "image_index_digest": "sha256:" + "5" * 64, "lock_sha512": "6" * 128,
+                            "descriptor_sha512": "7" * 128, "executable_sha256": digit * 64,
+                            "executable_sha512": digit * 128,
+                        }
+                        for (platform, architecture), digit in zip(qualification.RUNNER_PLATFORMS.items(), "89")
+                    }
                 data = request.canonical_json(document)
                 (self.downloads / f"qualification-{suite}.json").write_bytes(data)
                 results[suite] = {**result, "report_sha512": hashlib.sha512(data).hexdigest()}
@@ -425,6 +437,32 @@ if args.print_bootstrap_sha512:
                         self.verify()
                     self.assertFalse(self.snapshot.exists())
             path.write_bytes(original)
+
+    def test_hybrid_noise_report_requires_both_runner_results_for_one_image(self):
+        suite = "hybrid-noise"
+        original = (self.downloads / f"qualification-{suite}.json").read_bytes()
+        catalog = json.loads((self.downloads / qualification.CATALOG).read_bytes())
+        record = catalog["suites"][suite]
+        qualification.verify_report(original, suite, record, self.facts, None)
+        for overrides in (
+            {"image_index_digest": "sha256:" + "a" * 64}, {"lock_sha512": "b" * 128},
+            {"descriptor_sha512": "c" * 128}, {"executable_sha512": "8" * 128},
+            {"platform": "linux/aarch64"}, {"encrypted_round_trips": 259},
+            {"rejected_mismatches": ["psk", "identity"]}, {"transport": "development"},
+        ):
+            with self.subTest(overrides=list(overrides)):
+                document = json.loads(original)
+                document["runner_reports"]["linux-x86-64"].update(overrides)
+                data = request.canonical_json(document)
+                updated = {**record, "report_sha512": hashlib.sha512(data).hexdigest()}
+                with self.assertRaisesRegex(evidence.EvidenceError, "signed runner evidence"):
+                    qualification.verify_report(data, suite, updated, self.facts, None)
+        document = json.loads(original)
+        del document["runner_reports"]["linux-arm64"]
+        data = request.canonical_json(document)
+        updated = {**record, "report_sha512": hashlib.sha512(data).hexdigest()}
+        with self.assertRaisesRegex(evidence.EvidenceError, "signed runner evidence"):
+            qualification.verify_report(data, suite, updated, self.facts, None)
 
     def test_cloud_access_report_requires_the_signed_clients_and_independent_transport(self):
         for suite in ("mac-cloud-access", "ipad-cloud-access"):

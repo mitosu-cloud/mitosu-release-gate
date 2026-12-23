@@ -295,6 +295,14 @@ summary under `cloud_access`. It carries MLS `0x0022`, room identity
 continuity, hybrid TLS observations per client, and the verified release
 receipts and Linux image ID.
 
+For hybrid Noise, include the original standalone runner result from each
+native Linux architecture under `runner_reports`, keyed by `linux-arm64` and
+`linux-x86-64`. The controller requires the same reviewed runtime lock,
+immutable image index and protocol descriptor on both platforms, a distinct
+executable digest for each, and the completed round-trip and rejection checks.
+The reviewer also checks the runner lock proof, native execution records and
+the separate Rust peer interoperability results.
+
 Each record supplies its reviewed `source_sha`, `report_sha512`,
 `mode` `signed-release`, integer counts `passed`, `failed` and `skipped`,
 and the observed native `platforms`. The catalog does not include clean
