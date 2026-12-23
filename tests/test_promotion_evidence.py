@@ -173,7 +173,8 @@ if args.print_bootstrap_sha512:
             for suite, requirements in qualification.SUITES.items():
                 result = {
                     "source_sha": "c" * 40,
-                    "mode": "signed-release", "passed": 1, "failed": 0, "skipped": 0,
+                    "mode": "signed-release", "passed": 6 if suite == "startup-backup" else 1,
+                    "failed": 0, "skipped": 0,
                     "platforms": sorted({min(group) for group in requirements}),
                 }
                 document = {"schema": qualification.REPORT_SCHEMA, "suite": suite, **release, **result}
@@ -181,6 +182,24 @@ if args.print_bootstrap_sha512:
                     document["ipad_testflight"] = ipad
                 if suite in qualification.CLOUD_ACCESS:
                     document["cloud_access"] = self.cloud_access(result["platforms"], ipad)
+                if suite == "startup-backup":
+                    document["startup_backup_runs"] = {
+                        platform: {
+                            "schema": qualification.STARTUP_REPORT_SCHEMA, "source_sha": result["source_sha"],
+                            "architecture": architecture, "credential_mode": "system",
+                            "workload_bytes": qualification.STARTUP_WORKLOAD_BYTES,
+                            "xcresult": qualification.STARTUP_XCTEST,
+                            "checks": dict.fromkeys(qualification.STARTUP_CHECKS, True),
+                            "distribution": {
+                                "tag": "v1.2.3-build.4", "source_commit": "5" * 40, "build_commit": "6" * 40,
+                                "manifest_sha512": "7" * 128, "signer_der_sha512": "8" * 128,
+                                **{name: {"sha512": digit * 128, "size": 10}
+                                   for name, digit in zip(("image", "provenance", "installed_binary"), digits)},
+                            },
+                        }
+                        for (platform, architecture), digits in zip(qualification.STARTUP_ARCHITECTURES.items(),
+                                                                     ("abc", "def"))
+                    }
                 if suite == "hybrid-noise":
                     document["runner_reports"] = {
                         platform: {
@@ -463,6 +482,40 @@ if args.print_bootstrap_sha512:
         updated = {**record, "report_sha512": hashlib.sha512(data).hexdigest()}
         with self.assertRaisesRegex(evidence.EvidenceError, "signed runner evidence"):
             qualification.verify_report(data, suite, updated, self.facts, None)
+
+    def test_startup_backup_requires_both_native_proofs_and_all_cases(self):
+        suite = "startup-backup"
+        original = (self.downloads / f"qualification-{suite}.json").read_bytes()
+        catalog = json.loads((self.downloads / qualification.CATALOG).read_bytes())
+        record = catalog["suites"][suite]
+        qualification.verify_report(original, suite, record, self.facts, None)
+
+        for path, value in (
+            (("startup_backup_runs",), None),
+            (("startup_backup_runs", "macos-x86-64"), None),
+            (("startup_backup_runs", "macos-x86-64", "architecture"), "arm64"),
+            (("startup_backup_runs", "macos-x86-64", "source_sha"), "d" * 40),
+            (("startup_backup_runs", "macos-x86-64", "credential_mode"), "development"),
+            (("startup_backup_runs", "macos-x86-64", "xcresult", "passedTests"), 2),
+            (("startup_backup_runs", "macos-x86-64", "xcresult", "failedTests"), False),
+            (("startup_backup_runs", "macos-x86-64", "checks", "retry_completed"), False),
+            (("startup_backup_runs", "macos-x86-64", "checks", "fresh_launch_completed"), False),
+            (("startup_backup_runs", "macos-x86-64", "distribution", "manifest_sha512"), "9" * 128),
+            (("startup_backup_runs", "macos-x86-64", "distribution", "signer_der_sha512"), "9" * 128),
+            (("startup_backup_runs", "macos-x86-64", "distribution", "image", "sha512"), "a" * 128),
+            (("startup_backup_runs", "macos-x86-64", "distribution", "installed_binary", "sha512"), "c" * 128),
+            (("passed",), 5),
+        ):
+            with self.subTest(path=path):
+                document = json.loads(original)
+                parent = document
+                for field in path[:-1]:
+                    parent = parent[field]
+                parent[path[-1]] = value
+                data = request.canonical_json(document)
+                updated = {**record, "passed": document["passed"], "report_sha512": hashlib.sha512(data).hexdigest()}
+                with self.assertRaisesRegex(evidence.EvidenceError, "native startup backup evidence"):
+                    qualification.verify_report(data, suite, updated, self.facts, None)
 
     def test_cloud_access_report_requires_the_signed_clients_and_independent_transport(self):
         for suite in ("mac-cloud-access", "ipad-cloud-access"):

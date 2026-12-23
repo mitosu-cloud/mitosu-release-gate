@@ -36,6 +36,16 @@ LINUX_TERMINAL_TARGETS = {"linux-arm64": "aarch64-unknown-linux-gnu",
 RUNNER_PLATFORMS = {"linux-arm64": "aarch64", "linux-x86-64": "x86_64"}
 RUNNER_REPORT_SCHEMA = "io.mitosu.hybrid-noise-runner/v1"
 RUNNER_TRANSPORT = "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s"
+STARTUP_REPORT_SCHEMA = "io.mitosu.startup-backup-distribution/v1"
+STARTUP_ARCHITECTURES = {"macos-arm64": "arm64", "macos-x86-64": "x86_64"}
+STARTUP_WORKLOAD_BYTES = 4 * 1024 ** 3
+STARTUP_XCTEST = {"result": "Passed", "totalTestCount": 3, "passedTests": 3, "failedTests": 0, "skippedTests": 0}
+STARTUP_CHECKS = {
+    "local_edit_during_backup", "completed_status", "status_dismissed",
+    "integrity_failure", "sync_paused_notice", "retry_completed",
+    "interrupted_during_backup", "fresh_launch_completed",
+}
+MAC_RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-build\.[0-9]+(?:\.[0-9]+){0,2}")
 
 # Each group requires at least one observed platform.
 SUITES = {
@@ -216,6 +226,48 @@ def _check_runner_reports(reports):
         raise EvidenceError(problem)
 
 
+def _check_startup_backups(reports, result):
+    problem = "Missing or inconsistent native startup backup evidence"
+    if (not isinstance(reports, dict) or reports.keys() != STARTUP_ARCHITECTURES.keys()
+            or set(result["platforms"]) != STARTUP_ARCHITECTURES.keys() or result["passed"] != 6):
+        raise EvidenceError(problem)
+    release_fields = ("tag", "source_commit", "build_commit", "manifest_sha512", "signer_der_sha512")
+    artifact_fields = ("image", "provenance", "installed_binary")
+    distributions = set()
+    measurements = {field: set() for field in artifact_fields}
+    for platform, architecture in STARTUP_ARCHITECTURES.items():
+        report = reports[platform]
+        expected = {
+            "schema": STARTUP_REPORT_SCHEMA, "source_sha": result["source_sha"],
+            "architecture": architecture, "credential_mode": "system", "workload_bytes": STARTUP_WORKLOAD_BYTES,
+        }
+        if (not isinstance(report, dict) or set(report) != {*expected, "xcresult", "checks", "distribution"}
+                or any(type(report[key]) is not type(value) or report[key] != value for key, value in expected.items())):
+            raise EvidenceError(problem)
+        xcresult, checks, release = (report[key] for key in ("xcresult", "checks", "distribution"))
+        if (not isinstance(xcresult, dict) or xcresult.keys() != STARTUP_XCTEST.keys()
+                or any(type(xcresult[key]) is not type(value) or xcresult[key] != value
+                       for key, value in STARTUP_XCTEST.items())
+                or not isinstance(checks, dict) or checks.keys() != STARTUP_CHECKS
+                or any(value is not True for value in checks.values())
+                or not isinstance(release, dict) or set(release) != {*release_fields, *artifact_fields}
+                or not isinstance(release["tag"], str) or not MAC_RELEASE_TAG.fullmatch(release["tag"])
+                or any(not isinstance(release[key], str) or not SHA40.fullmatch(release[key])
+                       or release[key] == "0" * 40 for key in ("source_commit", "build_commit"))
+                or not all(_sha512(release[key]) for key in ("manifest_sha512", "signer_der_sha512"))):
+            raise EvidenceError(problem)
+        distributions.add(tuple(release[field] for field in release_fields))
+        for field in artifact_fields:
+            artifact = release[field]
+            if (not isinstance(artifact, dict) or set(artifact) != {"sha512", "size"}
+                    or not _sha512(artifact["sha512"]) or type(artifact["size"]) is not int
+                    or not 0 < artifact["size"] < 10**19):
+                raise EvidenceError(problem)
+            measurements[field].add(artifact["sha512"])
+    if len(distributions) != 1 or any(len(digests) != len(STARTUP_ARCHITECTURES) for digests in measurements.values()):
+        raise EvidenceError(problem)
+
+
 def verify_report(data, suite, result, promotion, ipad):
     """Match a signed-suite summary to the reviewed release and result."""
     if hashlib.sha512(data).hexdigest() != result["report_sha512"]:
@@ -240,3 +292,5 @@ def verify_report(data, suite, result, promotion, ipad):
         _check_cloud_access(document.get("cloud_access"), suite, result["platforms"], ipad)
     if suite == "hybrid-noise":
         _check_runner_reports(document.get("runner_reports"))
+    if suite == "startup-backup":
+        _check_startup_backups(document.get("startup_backup_runs"), result)

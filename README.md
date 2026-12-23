@@ -303,6 +303,15 @@ executable digest for each, and the completed round-trip and rejection checks.
 The reviewer also checks the runner lock proof, native execution records and
 the separate Rust peer interoperability results.
 
+For startup backup, include the two `startup-backup-release.json` receipts
+under `startup_backup_runs`, keyed by `macos-arm64` and `macos-x86-64`. Use
+the receipts emitted by the signed XCTest runner. The controller requires
+all six passing tests, the native system credential profile on each
+architecture, and the same signed Mac manifest and E2E revision. The
+disk image, build provenance, and measured executable must be distinct
+for each architecture. The reviewer checks both original distributions
+and their independent release approvals.
+
 Each record supplies its reviewed `source_sha`, `report_sha512`,
 `mode` `signed-release`, integer counts `passed`, `failed` and `skipped`,
 and the observed native `platforms`. The catalog does not include clean
