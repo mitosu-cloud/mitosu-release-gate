@@ -290,6 +290,13 @@ and required native platforms are defined in `release_gate/qualification.py`.
 Record both native client platforms for Mac and Linux suites. The shared
 terminal suite also requires a physical iPad. Either supported architecture
 can satisfy a client platform where the suite allows alternatives.
+Cloud access qualification uses the approved Mac app and Linux terminal.
+The iPad cloud access suite also runs the approved TestFlight build on a
+physical iPad. Copy the sanitized cloud suite result into each cloud access
+summary under `cloud_access`. It carries MLS `0x0022`, room identity
+continuity, hybrid TLS observations per client, and the verified release
+receipts and Linux image ID.
+
 Each record supplies its reviewed `source_sha`, `report_sha512`,
 `mode` `signed-release`, integer counts `passed`, `failed` and `skipped`,
 and the observed native `platforms`. The catalog does not include clean

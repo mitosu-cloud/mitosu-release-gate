@@ -28,15 +28,20 @@ IPAD = frozenset({"physical-ipad"})
 MACOS = frozenset({"macos-arm64", "macos-x86-64"})
 LINUX = frozenset({"linux-arm64", "linux-x86-64"})
 PLATFORMS = IPAD | MACOS | LINUX
+CLOUD_ACCESS = {"mac-cloud-access", "ipad-cloud-access"}
+CLOUD_TLS = {"protocol": "TLSv1_3", "group": "X25519MLKEM768",
+             "signer": "ML_DSA_87", "cipher": "TLS13_AES_256_GCM_SHA384"}
+LINUX_TERMINAL_TARGETS = {"linux-arm64": "aarch64-unknown-linux-gnu",
+                          "linux-x86-64": "x86_64-unknown-linux-gnu"}
 
 # Each group requires at least one observed platform.
 SUITES = {
     "basic-notes-sync": (MACOS,),
     "hybrid-noise": ({"linux-arm64"}, {"linux-x86-64"}),
-    "ipad-cloud-access": (IPAD,),
+    "ipad-cloud-access": (IPAD, MACOS, LINUX),
     "ipad-secrets": (IPAD,),
     "ipad-workspace-sync": (IPAD,),
-    "mac-cloud-access": (MACOS,),
+    "mac-cloud-access": (MACOS, LINUX),
     "mac-linux-notes-sync": (MACOS, LINUX),
     "mls-terminal-shared-pty": (MACOS, LINUX, IPAD),
     "notes-client-3way-sync": (MACOS, LINUX),
@@ -131,6 +136,49 @@ def verify_testflight_receipt(data, approved_sha512):
     }
 
 
+def _check_cloud_access(result, suite, platforms, ipad):
+    problem = f"Missing or inconsistent signed cloud access evidence: {suite}"
+    if not isinstance(result, dict):
+        raise EvidenceError(problem)
+    physical = suite == "ipad-cloud-access"
+    expected = {"wire_suite": "0x0022", "enrolled_signer": True, "rooms": 4, "app_rooms": 5,
+                "same_nodes_after_restart": True}
+    if any(type(result.get(key)) is not type(value) or result[key] != value for key, value in expected.items()):
+        raise EvidenceError(problem)
+    roles = {"mac", "mac_restart", "linux", "mac_app", "mac_app_relaunch", "linux_terminal"}
+    if physical:
+        roles.add("ipad_app")
+        if result.get("ipad_release") != {key: value for key, value in ipad.items() if key != "distribution"}:
+            raise EvidenceError(problem)
+    try:
+        mac = result["mac_release"]
+        terminal = result["terminal_proof"]
+        files = terminal["files"]
+        linux = files["linux"]
+        executable = linux["executable"]
+        tls = result["managed_tls"]
+        connections = tls["connections"]
+        image = result["terminal_image_id"]
+        nodes = result["distinct_nodes"]
+        linux_targets = {LINUX_TERMINAL_TARGETS[item] for item in platforms if item in LINUX}
+        if (mac["bundle_id"] != "io.mitosu.app" or not SHA40.fullmatch(mac["source_commit"])
+                or not _sha512(mac["manifest_sha512"]) or not _sha512(mac["binary_sha512"])
+                or terminal["mode"] != "signed-terminal" or set(files) != {"linux"}
+                or linux_targets != {linux["target"]} or not _sha512(terminal["approval_sha512"])
+                or not _sha512(linux["manifest_sha512"]) or not _sha512(linux["signature_sha512"])
+                or not _sha512(executable["sha512"]) or type(executable["size"]) is not int
+                or executable["size"] < 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", image)
+                or type(nodes) is not int or nodes < (15 if physical else 10)
+                or tls["profile"] != CLOUD_TLS or not roles <= set(connections)):
+            raise EvidenceError(problem)
+        for role in roles:
+            counts = connections[role]
+            if set(counts) != {"coordinator", "relay"} or any(type(n) is not int or n < 1 for n in counts.values()):
+                raise EvidenceError(problem)
+    except (KeyError, AttributeError, TypeError) as error:
+        raise EvidenceError(problem) from error
+
+
 def verify_report(data, suite, result, promotion, ipad):
     """Match a signed-suite summary to the reviewed release and result."""
     if hashlib.sha512(data).hexdigest() != result["report_sha512"]:
@@ -151,3 +199,5 @@ def verify_report(data, suite, result, promotion, ipad):
             raise EvidenceError(f"Suite qualification report disagrees with the reviewed {field}: {suite}")
     if not IPAD.isdisjoint(result["platforms"]) and document.get("ipad_testflight") != ipad:
         raise EvidenceError(f"Physical iPad report does not identify the reviewed TestFlight build: {suite}")
+    if suite in CLOUD_ACCESS:
+        _check_cloud_access(document.get("cloud_access"), suite, result["platforms"], ipad)

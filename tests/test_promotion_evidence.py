@@ -179,6 +179,8 @@ if args.print_bootstrap_sha512:
                 document = {"schema": qualification.REPORT_SCHEMA, "suite": suite, **release, **result}
                 if "physical-ipad" in result["platforms"]:
                     document["ipad_testflight"] = ipad
+                if suite in qualification.CLOUD_ACCESS:
+                    document["cloud_access"] = self.cloud_access(result["platforms"], ipad)
                 data = request.canonical_json(document)
                 (self.downloads / f"qualification-{suite}.json").write_bytes(data)
                 results[suite] = {**result, "report_sha512": hashlib.sha512(data).hexdigest()}
@@ -187,6 +189,31 @@ if args.print_bootstrap_sha512:
         data = request.canonical_json(catalog)
         (self.downloads / qualification.CATALOG).write_bytes(data)
         self.facts["qualification_sha512"] = hashlib.sha512(data).hexdigest()
+
+    @staticmethod
+    def cloud_access(platforms, ipad):
+        roles = {"mac", "mac_restart", "linux", "mac_app", "mac_app_relaunch", "linux_terminal"}
+        physical = "physical-ipad" in platforms
+        if physical:
+            roles.add("ipad_app")
+        linux_platform, = qualification.LINUX.intersection(platforms)
+        report = {
+            "wire_suite": "0x0022", "enrolled_signer": True, "rooms": 4, "app_rooms": 5,
+            "same_nodes_after_restart": True, "distinct_nodes": 15 if physical else 10,
+            "mac_release": {"bundle_id": "io.mitosu.app", "source_commit": "d" * 40,
+                            "manifest_sha512": "e" * 128, "binary_sha512": "f" * 128},
+            "terminal_proof": {"mode": "signed-terminal", "approval_sha512": "a" * 128, "files": {
+                "linux": {"target": qualification.LINUX_TERMINAL_TARGETS[linux_platform],
+                          "manifest_sha512": "b" * 128, "signature_sha512": "c" * 128,
+                          "executable": {"size": 1234, "sha512": "d" * 128}},
+            }},
+            "terminal_image_id": "sha256:" + "e" * 64,
+            "managed_tls": {"profile": qualification.CLOUD_TLS,
+                            "connections": {role: {"coordinator": 1, "relay": 1} for role in roles}},
+        }
+        if physical:
+            report["ipad_release"] = {key: value for key, value in ipad.items() if key != "distribution"}
+        return report
 
     def sign_bundle(self):
         manifest_digest = hashlib.sha512(self.manifest.read_bytes()).digest()
@@ -263,6 +290,9 @@ if args.print_bootstrap_sha512:
         for suite, platforms in (
             ("basic-notes-sync", ["linux-x86-64"]),
             ("mac-cloud-access", ["linux-x86-64"]),
+            ("mac-cloud-access", ["macos-arm64"]),
+            ("ipad-cloud-access", ["physical-ipad", "macos-arm64"]),
+            ("ipad-cloud-access", ["physical-ipad", "linux-x86-64"]),
             ("mac-linux-notes-sync", ["macos-arm64"]),
             ("mac-linux-notes-sync", ["linux-arm64"]),
             ("mls-terminal-shared-pty", ["physical-ipad", "macos-arm64"]),
@@ -356,6 +386,32 @@ if args.print_bootstrap_sha512:
                         self.verify()
                     self.assertFalse(self.snapshot.exists())
             path.write_bytes(original)
+
+    def test_cloud_access_report_requires_the_signed_clients_and_independent_transport(self):
+        for suite in ("mac-cloud-access", "ipad-cloud-access"):
+            original = json.loads((self.downloads / f"qualification-{suite}.json").read_bytes())
+            ipad = original.get("ipad_testflight")
+            cases = [
+                lambda doc: doc.pop("cloud_access"),
+                lambda doc: doc["cloud_access"].update(wire_suite="0x0907"),
+                lambda doc: doc["cloud_access"]["mac_release"].update(binary_sha512="0" * 128),
+                lambda doc: doc["cloud_access"]["terminal_proof"].update(mode="development"),
+                lambda doc: doc["cloud_access"]["terminal_proof"]["files"]["linux"].update(
+                    target="x86_64-unknown-linux-gnu"),
+                lambda doc: doc["cloud_access"].update(terminal_image_id="mitosu-terminal:latest"),
+                lambda doc: doc["cloud_access"]["managed_tls"]["connections"].pop("linux_terminal"),
+                lambda doc: doc["cloud_access"]["managed_tls"]["connections"]["mac_app_relaunch"].update(relay=0),
+            ]
+            if ipad:
+                cases.append(lambda doc: doc["cloud_access"]["ipad_release"].update(build_number="99"))
+            for index, invalidate in enumerate(cases):
+                with self.subTest(suite=suite, case=index):
+                    document = json.loads(request.canonical_json(original))
+                    invalidate(document)
+                    raw = request.canonical_json(document)
+                    reviewed = {**original, "report_sha512": hashlib.sha512(raw).hexdigest()}
+                    with self.assertRaisesRegex(evidence.EvidenceError, f"signed cloud access evidence: {suite}"):
+                        qualification.verify_report(raw, suite, reviewed, self.facts, ipad)
 
     def test_reviewed_digest_cannot_substitute_an_incomplete_testflight_delivery(self):
         path = self.downloads / qualification.TESTFLIGHT_RECEIPT
