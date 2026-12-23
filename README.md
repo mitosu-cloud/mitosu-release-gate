@@ -295,6 +295,14 @@ summary under `cloud_access`. It carries MLS `0x0022`, room identity
 continuity, hybrid TLS observations per client, and the verified release
 receipts and Linux image ID.
 
+For the shared terminal suite, include the E2E controller's
+`shared-terminal-release.json` under `shared_terminal`. Use its 28 passing
+checks, source revision and three native platforms in the summary. The gate
+requires the signed Mac and Linux executable identities, the same physical
+TestFlight build as the reviewed delivery, and the retired test account.
+It also requires the enrolled MLS `0x0022` room and the hybrid TLS evidence
+from all seven host, terminal and UI launch traces.
+
 For hybrid Noise, include the original standalone runner result from each
 native Linux architecture under `runner_reports`, keyed by `linux-arm64` and
 `linux-x86-64`. The controller requires the same reviewed runtime lock,

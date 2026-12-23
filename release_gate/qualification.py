@@ -46,6 +46,12 @@ STARTUP_CHECKS = {
     "interrupted_during_backup", "fresh_launch_completed",
 }
 MAC_RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-build\.[0-9]+(?:\.[0-9]+){0,2}")
+SHARED_TERMINAL_SCHEMA = "io.mitosu.shared-terminal-distribution/v1"
+SHARED_TERMINAL_CHECKS = 28
+SHARED_TERMINAL_CIPHERSUITE = "MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87"
+SHARED_TERMINAL_LAUNCHES = {
+    "daemon", "terminal", "reconnected_terminal", "mac_1", "ipad_1", "ipad_2", "ipad_3",
+}
 
 # Each group requires at least one observed platform.
 SUITES = {
@@ -268,6 +274,72 @@ def _check_startup_backups(reports, result):
         raise EvidenceError(problem)
 
 
+def _check_shared_terminal(report, result, ipad):
+    problem = "Missing or inconsistent signed shared terminal evidence"
+    expected = {
+        "schema": SHARED_TERMINAL_SCHEMA, "source_sha": result["source_sha"],
+        "checks": SHARED_TERMINAL_CHECKS, "fixture_closed": True,
+    }
+    if (not isinstance(report, dict)
+            or set(report) != {*expected, "platforms", "mac_release", "terminal_proof", "ipad_release", "mls"}
+            or any(type(report[key]) is not type(value) or report[key] != value for key, value in expected.items())
+            or result["passed"] != SHARED_TERMINAL_CHECKS or not isinstance(ipad, dict)):
+        raise EvidenceError(problem)
+    mac_platforms = MACOS.intersection(result["platforms"])
+    linux_platforms = LINUX.intersection(result["platforms"])
+    if len(mac_platforms) != 1 or len(linux_platforms) != 1:
+        raise EvidenceError(problem)
+    mac_platform, = mac_platforms
+    linux_platform, = linux_platforms
+    try:
+        if (not isinstance(report["platforms"], list) or len(report["platforms"]) != 3
+                or set(report["platforms"]) != {mac_platform, linux_platform, "physical-ipad"}
+                or set(result["platforms"]) != set(report["platforms"])
+                or report["ipad_release"] != {key: value for key, value in ipad.items() if key != "distribution"}):
+            raise EvidenceError(problem)
+        mac = report["mac_release"]
+        terminal = report["terminal_proof"]
+        linux = terminal["files"]["linux"]
+        distribution_digests = (mac["manifest_sha512"], mac["signer_der_sha512"],
+                                terminal["approval_sha512"], terminal["public_key_sha512"],
+                                linux["manifest_sha512"], linux["signature_sha512"])
+        revisions = (mac["source_commit"], mac["build_commit"], terminal["source_commit"])
+        terminal_tag = terminal["tag"]
+        if (not isinstance(mac, dict)
+                or mac.keys() != {"tag", "source_commit", "build_commit", "architecture", "manifest_sha512",
+                                  "signer_der_sha512", "installed_binary"}
+                or not MAC_RELEASE_TAG.fullmatch(mac["tag"])
+                or mac["architecture"] != STARTUP_ARCHITECTURES[mac_platform]
+                or terminal.keys() != {"mode", "tag", "source_commit", "approval_sha512", "public_key_sha512", "files"}
+                or terminal["mode"] != "signed-terminal" or set(terminal["files"]) != {"linux"}
+                or not re.fullmatch(r"v[0-9][0-9A-Za-z._+-]{0,126}", terminal_tag)
+                or ".." in terminal_tag or terminal_tag.endswith(".")
+                or linux.keys() != {"target", "manifest_sha512", "signature_sha512", "executable"}
+                or linux["target"] != LINUX_TERMINAL_TARGETS[linux_platform]
+                or not all(_sha512(digest) for digest in distribution_digests)
+                or any(not SHA40.fullmatch(sha) or sha == "0" * 40 for sha in revisions)):
+            raise EvidenceError(problem)
+        for artifact in (mac["installed_binary"], linux["executable"]):
+            if (artifact.keys() != {"size", "sha512"} or not _sha512(artifact["sha512"])
+                    or type(artifact["size"]) is not int or artifact["size"] <= 0):
+                raise EvidenceError(problem)
+        mls = report["mls"]
+        tls = mls["managed_tls"]
+        connections = tls["connections"]
+        if (mls.keys() != {"wire_suite", "ciphersuite", "enrolled_peers", "managed_tls"}
+                or mls["wire_suite"] != "0x0022" or mls["ciphersuite"] != SHARED_TERMINAL_CIPHERSUITE
+                or type(mls["enrolled_peers"]) is not int or mls["enrolled_peers"] != 4
+                or tls.keys() != {"profile", "connections"} or tls["profile"] != CLOUD_TLS
+                or connections.keys() != SHARED_TERMINAL_LAUNCHES):
+            raise EvidenceError(problem)
+        for role in SHARED_TERMINAL_LAUNCHES:
+            counts = connections[role]
+            if counts.keys() != {"coordinator", "relay"} or any(type(n) is not int or n < 1 for n in counts.values()):
+                raise EvidenceError(problem)
+    except (AttributeError, KeyError, TypeError) as error:
+        raise EvidenceError(problem) from error
+
+
 def verify_report(data, suite, result, promotion, ipad):
     """Match a signed-suite summary to the reviewed release and result."""
     if hashlib.sha512(data).hexdigest() != result["report_sha512"]:
@@ -294,3 +366,5 @@ def verify_report(data, suite, result, promotion, ipad):
         _check_runner_reports(document.get("runner_reports"))
     if suite == "startup-backup":
         _check_startup_backups(document.get("startup_backup_runs"), result)
+    if suite == "mls-terminal-shared-pty":
+        _check_shared_terminal(document.get("shared_terminal"), result, ipad)

@@ -170,10 +170,11 @@ if args.print_bootstrap_sha512:
                 "version": "0.1.0", "build_number": "20261222.2.1", "build_id": build,
                 "delivery_sha512": delivery_sha512, "release_proof_sha512": "d" * 128,
             }
+            counts = {"startup-backup": 6, "mls-terminal-shared-pty": 28}
             for suite, requirements in qualification.SUITES.items():
                 result = {
                     "source_sha": "c" * 40,
-                    "mode": "signed-release", "passed": 6 if suite == "startup-backup" else 1,
+                    "mode": "signed-release", "passed": counts.get(suite, 1),
                     "failed": 0, "skipped": 0,
                     "platforms": sorted({min(group) for group in requirements}),
                 }
@@ -182,6 +183,8 @@ if args.print_bootstrap_sha512:
                     document["ipad_testflight"] = ipad
                 if suite in qualification.CLOUD_ACCESS:
                     document["cloud_access"] = self.cloud_access(result["platforms"], ipad)
+                if suite == "mls-terminal-shared-pty":
+                    document["shared_terminal"] = self.shared_terminal(result, ipad)
                 if suite == "startup-backup":
                     document["startup_backup_runs"] = {
                         platform: {
@@ -220,6 +223,40 @@ if args.print_bootstrap_sha512:
         data = request.canonical_json(catalog)
         (self.downloads / qualification.CATALOG).write_bytes(data)
         self.facts["qualification_sha512"] = hashlib.sha512(data).hexdigest()
+
+    @staticmethod
+    def shared_terminal(result, ipad):
+        apple, = set(result["platforms"]) & qualification.MACOS
+        linux, = set(result["platforms"]) & qualification.LINUX
+        return {
+            "schema": qualification.SHARED_TERMINAL_SCHEMA,
+            "source_sha": result["source_sha"], "checks": 28, "fixture_closed": True,
+            "platforms": list(result["platforms"]),
+            "mac_release": {
+                "tag": "v1.2.3-build.4", "source_commit": "d" * 40, "build_commit": "a" * 40,
+                "architecture": qualification.STARTUP_ARCHITECTURES[apple],
+                "manifest_sha512": "e" * 128, "signer_der_sha512": "9" * 128,
+                "installed_binary": {"size": 1234, "sha512": "f" * 128},
+            },
+            "terminal_proof": {
+                "mode": "signed-terminal", "tag": "v1.2.3", "source_commit": "5" * 40,
+                "approval_sha512": "a" * 128, "public_key_sha512": "7" * 128,
+                "files": {"linux": {
+                    "target": qualification.LINUX_TERMINAL_TARGETS[linux],
+                    "manifest_sha512": "b" * 128, "signature_sha512": "c" * 128,
+                    "executable": {"size": 1234, "sha512": "d" * 128},
+                }},
+            },
+            "ipad_release": {field: value for field, value in ipad.items() if field != "distribution"},
+            "mls": {
+                "wire_suite": "0x0022", "ciphersuite": qualification.SHARED_TERMINAL_CIPHERSUITE,
+                "enrolled_peers": 4, "managed_tls": {
+                    "profile": qualification.CLOUD_TLS,
+                    "connections": {role: {"coordinator": 1, "relay": 1}
+                                    for role in qualification.SHARED_TERMINAL_LAUNCHES},
+                },
+            },
+        }
 
     @staticmethod
     def cloud_access(platforms, ipad):
@@ -516,6 +553,42 @@ if args.print_bootstrap_sha512:
                 updated = {**record, "passed": document["passed"], "report_sha512": hashlib.sha512(data).hexdigest()}
                 with self.assertRaisesRegex(evidence.EvidenceError, "native startup backup evidence"):
                     qualification.verify_report(data, suite, updated, self.facts, None)
+
+    def test_shared_terminal_requires_the_exact_signed_clients_and_all_launches(self):
+        suite = "mls-terminal-shared-pty"
+        original = (self.downloads / f"qualification-{suite}.json").read_bytes()
+        document = json.loads(original)
+        ipad = document["ipad_testflight"]
+        reviewed = {**document, "report_sha512": hashlib.sha512(original).hexdigest()}
+        qualification.verify_report(original, suite, reviewed, self.facts, ipad)
+        path = ("shared_terminal",)
+        for field, value in (
+            (path, None),
+            (path + ("source_sha",), "3" * 40),
+            (path + ("fixture_closed",), False),
+            (path + ("checks",), 27),
+            (path + ("checks",), 28.0),
+            (path + ("platforms",), ["macos-arm64", "linux-x86-64", "physical-ipad"]),
+            (path + ("mac_release", "architecture"), "x86_64"),
+            (path + ("mac_release", "installed_binary", "sha512"), "0" * 128),
+            (path + ("terminal_proof", "mode"), "development"),
+            (path + ("terminal_proof", "files", "linux", "target"), "x86_64-unknown-linux-gnu"),
+            (path + ("ipad_release", "build_id"), "another-build"),
+            (path + ("mls", "wire_suite"), "0x0907"),
+            (path + ("mls", "enrolled_peers"), 3),
+            (path + ("mls", "managed_tls", "connections", "reconnected_terminal"), None),
+            (path + ("mls", "managed_tls", "connections", "ipad_3", "relay"), 0),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = json.loads(original)
+                parent = changed
+                for name in field[:-1]:
+                    parent = parent[name]
+                parent[field[-1]] = value
+                contents = request.canonical_json(changed)
+                new_review = {**reviewed, "report_sha512": hashlib.sha512(contents).hexdigest()}
+                with self.assertRaisesRegex(evidence.EvidenceError, "signed shared terminal evidence"):
+                    qualification.verify_report(contents, suite, new_review, self.facts, ipad)
 
     def test_cloud_access_report_requires_the_signed_clients_and_independent_transport(self):
         for suite in ("mac-cloud-access", "ipad-cloud-access"):
