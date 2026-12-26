@@ -23,33 +23,51 @@ single-use authorization names the exact private inputs and evidence it sees.
   request, the controller's public certificate, and CMS ciphertext only. It
   never contains the OIDC JWT or another bearer credential in plaintext.
 - **Private controller:** holds a one-time decryption private key, replay ledger,
-  private-repository read access, signing/notarization credentials, and release
-  state. It is the sole release authority.
+  private-repository read access, a separate gate repository REST read
+  credential, signing and notarization credentials, and release state. It is
+  the sole release authority.
 
 ## Authorization protocol
 
-1. The controller records a pending operation, generates a UUIDv4 plus a
-   one-time RSA certificate/key pair of at least 3072 bits, and keeps the key
-   private. The gate requires CMS AuthEnvelopedData with AES-256-GCM so public
+1. The controller generates a UUIDv4 and a one-time ML-KEM-1024 key.
+   Its private ML-DSA-87 authority signs a certificate for the exact UUID
+   and operation kind with a maximum lifetime of one day. The controller
+   tests the recipient locally and keeps the decryption key private. The gate uses CMS KEMRecipientInfo with HKDF-SHA256 and AES-256 key
+   wrap. CMS AuthEnvelopedData protects the payload with AES-256-GCM so public
    storage cannot read or undetectably alter the authorization envelope.
 2. The workflow inputs include the operation facts, UUID, and base64 public
-   certificate. GitHub's protected environment pauses before runner allocation.
+   certificate. The controller records that certificate, the facts and the
+   dispatch run ID before accepting an approval. GitHub's protected environment
+   pauses before runner allocation.
 3. After review, the runner creates canonical request bytes. The request binds
    the operation facts, GitHub run identity, controller UUID, and certificate
-   SHA-256.
-4. The runner requests a GitHub OIDC JWT whose `aud` is the request SHA-256,
+   SHA-512.
+4. The runner requests a GitHub OIDC JWT whose `aud` is the request SHA-512,
    embeds it with that digest in a canonical envelope, encrypts the envelope to
    the one-time certificate, and uploads only ciphertext and public data.
-5. The controller downloads the artifact, checks the request against its pending
-   operation, decrypts in memory, and verifies the JWT signature against GitHub's
-   OIDC JWKS. It validates every claim in the policy, exact workflow SHA, times,
-   audience/digest, environment subject, and run metadata, and separately checks
-   through GitHub's API that `main` still has the required ruleset, that the
-   environment still names the pinned reviewer, and that the run's review
-   history records that reviewer approving the exact environment.
-6. In one transaction the controller consumes the JWT `jti`, controller UUID,
-   and GitHub run/attempt. It then revalidates private source, build, artifact,
-   tag, and (for promotion) E2E evidence before acting.
+5. The controller downloads the artifact and checks the request against its
+   pending operation. The receiver requires the exact CMS profile before
+   decryption, authenticates in memory with the pending certificate and key,
+   and matches the recovered request digest. The controller verifies the JWT
+   signature against GitHub's OIDC JWKS. It validates the exact workflow
+   SHA, times, audience/digest, run metadata and environment subject with
+   immutable owner and repository IDs. It separately checks
+   through GitHub's API that `main` has the required branch protections and the
+   environment allows only `main`, names the pinned reviewer and disables
+   administrator bypass. The review history must contain that reviewer's
+   approval for the exact environment name and ID. GitHub's history is scoped
+   to the run, so the controller verifies it is still the completed first
+   attempt before and after reading the history.
+6. The private evidence verifier revalidates the source, build, artifact,
+   tag and promotion E2E evidence against the registered operation facts.
+   A stable promotion binds the exact manifest and bootstrap digests and
+   the current stable generation and digest before review. The issuer
+   refuses a changed predecessor before signing. The origin rechecks it
+   under the promotion lock before applying the approval.
+   In one transaction the controller rechecks those facts and consumes
+   the JWT `jti`, controller UUID and GitHub run identity. It records the
+   reviewer's ID, environment ID and SHA-512 of the accepted evidence
+   before allowing the private operation to proceed.
 
 The release and promotion authorizations are deliberately different workflows,
 environments, subjects, audiences, request kinds, and ledger events. A release
@@ -62,6 +80,7 @@ authorization cannot promote an artifact.
 | Public artifact is downloaded | It contains CMS ciphertext encrypted to a one-time controller key; the OIDC JWT is never uploaded in plaintext. |
 | Workflow input or shell injection | Inputs enter via quoted environment variables and are accepted only after strict SemVer, hash, UUID, base64, and integer validation. |
 | Request or certificate substitution | OIDC audience binds the canonical request digest; the request binds the exact certificate digest and pending UUID. |
+| A dispatch supplies a valid ML-KEM key from an unrelated issuer | The runner verifies the recipient against the ML-DSA-87 authority configured independently on the protected approval environment before requesting a token. |
 | Replayed approval | Controller atomically consumes `jti`, pending UUID, and run/attempt; all have short expiry. |
 | Gate repository fork or alternate ref | Request generator and controller require immutable repository ID, exact repository, protected `main`, event, workflow ref, and workflow SHA. |
 | Pull request reaches privileged runner | Approval workflows have only `workflow_dispatch` and a `main`-pinned group. CI uses a different repository-restricted group containing only hostile-code runners; both groups use unique labels and isolated disposable VMs. |

@@ -5,30 +5,35 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import closing
 import hashlib
+import http.client
 import json
 import os
-import re
-import subprocess
+import sys
+import tempfile
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from release_gate.envelope import ENVELOPE_SCHEMA, MAX_REQUEST_BYTES
+from release_gate.recipient import encrypt as _encrypt, validate_certificate
+from release_gate.request import (
+    AUDIENCE_PREFIX,
+    SCHEMA as REQUEST_SCHEMA,
+    WORKFLOW_REFS,
+    canonical_json,
+    request_audience,
+    validate_release_facts,
+)
 
 ISSUER = "https://token.actions.githubusercontent.com"
-AUDIENCE_PREFIX = "urn:mitosu:release-gate:v1:"
-ENVELOPE_SCHEMA = "io.mitosu.sealed-release-authorization/v1"
 MAX_RESPONSE_BYTES = 1024 * 1024
-MAX_REQUEST_BYTES = 64 * 1024
-
-
-def _canonical_json(value: dict[str, Any]) -> bytes:
-    return (
-        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        + "\n"
-    ).encode("ascii")
+AUTHORITY_ENV = "MITOSU_RELEASE_RECIPIENT_CA_B64"
 
 
 def _decode_payload_without_verification(token: str) -> dict[str, Any]:
@@ -49,7 +54,7 @@ def _decode_payload_without_verification(token: str) -> dict[str, Any]:
 
 def _validate_request(
     request_path: Path, certificate_path: Path, audience: str
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, str, str]:
     request_bytes = request_path.read_bytes()
     if not request_bytes or len(request_bytes) > MAX_REQUEST_BYTES:
         raise RuntimeError("canonical request has an invalid size")
@@ -57,68 +62,55 @@ def _validate_request(
         request = json.loads(request_bytes)
     except json.JSONDecodeError as error:
         raise RuntimeError("canonical request is invalid JSON") from error
-    if not isinstance(request, dict) or _canonical_json(request) != request_bytes:
+    if not isinstance(request, dict) or canonical_json(request) != request_bytes:
         raise RuntimeError("request bytes are not canonical")
 
-    digest = hashlib.sha256(request_bytes).hexdigest()
     kind = request.get("kind")
-    expected_audience = f"{AUDIENCE_PREFIX}{kind}:sha256:{digest}"
-    if audience != expected_audience:
+    controller = request.get("controller")
+    if (request.get("schema") != REQUEST_SCHEMA or not isinstance(kind, str)
+            or kind not in WORKFLOW_REFS or not isinstance(controller, dict)):
+        raise RuntimeError("invalid release authorization request")
+
+    digest = hashlib.sha512(request_bytes).hexdigest()
+    if audience != request_audience(kind, digest):
         raise RuntimeError("OIDC audience is not bound to the request")
 
+    if kind == "release":
+        try:
+            validate_release_facts(request.get("release"))
+        except ValueError as error:
+            raise RuntimeError(f"Invalid release facts: {error}") from error
+
     certificate = certificate_path.read_bytes()
-    expected_certificate_digest = request.get("controller", {}).get(
-        "certificate_sha256"
-    )
-    if hashlib.sha256(certificate).hexdigest() != expected_certificate_digest:
+    if hashlib.sha512(certificate).hexdigest() != controller.get("certificate_sha512"):
         raise RuntimeError("controller certificate is not bound to the request")
-    return request_bytes, digest
+    return certificate, digest, kind, controller.get("request_id")
 
 
-def _validate_certificate(certificate_path: Path) -> None:
-    result = subprocess.run(
-        [
-            "openssl",
-            "x509",
-            "-in",
-            str(certificate_path),
-            "-noout",
-            "-checkend",
-            "600",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    if result.returncode != 0:
-        raise RuntimeError("controller certificate is invalid or expires too soon")
-    public_key = subprocess.run(
-        ["openssl", "x509", "-in", str(certificate_path), "-pubkey", "-noout"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    if public_key.returncode != 0:
-        raise RuntimeError("controller certificate has no usable public key")
-    details = subprocess.run(
-        ["openssl", "pkey", "-pubin", "-pubcheck", "-text_pub", "-noout"],
-        input=public_key.stdout,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=10,
-    )
-    bit_match = re.search(rb"Public-Key:\s*\(([0-9]+) bit\)", details.stdout)
-    if details.returncode != 0 or not bit_match or int(bit_match.group(1)) < 3072:
-        raise RuntimeError("controller certificate must contain an RSA key of 3072+ bits")
+def _read_recipient_authority() -> bytes:
+    encoded = os.environ.get(AUTHORITY_ENV, "")
+    if not encoded or len(encoded) > 24_576:
+        raise RuntimeError("a pinned recipient authority certificate is required")
+    try:
+        certificate = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise RuntimeError("recipient authority must be strict base64") from error
+    begin = b"-----BEGIN CERTIFICATE-----"
+    end = b"-----END CERTIFICATE-----"
+    pem = certificate.strip()
+    if (
+        len(certificate) > 16_384
+        or not pem.startswith(begin)
+        or not pem.endswith(end)
+        or pem.count(begin) != 1
+        or pem.count(end) != 1
+    ):
+        raise RuntimeError("recipient authority must be a single PEM certificate")
+    return certificate
 
 
 def _fetch_token(audience: str) -> str:
-    if not audience.startswith(AUDIENCE_PREFIX) or len(audience) > 256:
+    if not audience.startswith(f"{AUDIENCE_PREFIX}:") or len(audience) > 256:
         raise RuntimeError("refusing an audience outside the Mitosu gate namespace")
     request_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
@@ -139,17 +131,19 @@ def _fetch_token(audience: str) -> str:
         raise RuntimeError("GitHub OIDC request URL is outside the trusted endpoint")
     query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     query.append(("audience", audience))
-    url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), "")
+    target = urllib.parse.urlunsplit(
+        ("", "", parsed.path or "/", urllib.parse.urlencode(query), "")
     )
-    request = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
-        method="GET",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=15) as response:
-        payload = response.read(MAX_RESPONSE_BYTES + 1)
+    with closing(http.client.HTTPSConnection(hostname, port=443, timeout=15)) as connection:
+        connection.request(
+            "GET",
+            target,
+            headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
+        )
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"GitHub OIDC endpoint returned HTTP {response.status}")
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
     if len(payload) > MAX_RESPONSE_BYTES:
         raise RuntimeError("GitHub OIDC response exceeded the size limit")
     try:
@@ -173,38 +167,20 @@ def _seal(
     certificate_path: Path,
     output_path: Path,
 ) -> None:
-    plaintext = _canonical_json(
+    plaintext = canonical_json(
         {
             "oidc_token": token,
-            "request_sha256": digest,
+            "request_sha512": digest,
             "schema": ENVELOPE_SCHEMA,
         }
     )
+    ciphertext = _encrypt(plaintext, certificate_path)
     output_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(output_path.parent, 0o700)
     descriptor = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as output:
-            result = subprocess.run(
-                [
-                    "openssl",
-                    "cms",
-                    "-encrypt",
-                    "-binary",
-                    "-aes-256-gcm",
-                    "-outform",
-                    "DER",
-                    str(certificate_path),
-                ],
-                input=plaintext,
-                stdout=output,
-                stderr=subprocess.PIPE,
-                check=False,
-                timeout=15,
-            )
-        if result.returncode != 0 or output_path.stat().st_size == 0:
-            output_path.unlink(missing_ok=True)
-            raise RuntimeError("failed to encrypt the authorization envelope")
+            output.write(ciphertext)
     except BaseException:
         output_path.unlink(missing_ok=True)
         raise
@@ -218,12 +194,20 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     arguments = parser.parse_args()
 
-    _, digest = _validate_request(
+    certificate, digest, kind, request_id = _validate_request(
         arguments.request, arguments.certificate, arguments.audience
     )
-    _validate_certificate(arguments.certificate)
-    token = _fetch_token(arguments.audience)
-    _seal(token, digest, arguments.certificate, arguments.output)
+    # Validate and encrypt to the exact bytes authenticated by the request.
+    with tempfile.TemporaryDirectory() as directory:
+        recipient = Path(directory) / "recipient.pem"
+        authority = Path(directory) / "authority.pem"
+        recipient.write_bytes(certificate)
+        authority.write_bytes(_read_recipient_authority())
+        validate_certificate(recipient, authority, kind, request_id)
+        # Some providers support ML-KEM keys without CMS KEMRecipientInfo.
+        _encrypt(b"CMS recipient preflight", recipient)
+        token = _fetch_token(arguments.audience)
+        _seal(token, digest, recipient, arguments.output)
 
 
 if __name__ == "__main__":
