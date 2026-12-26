@@ -216,6 +216,15 @@ class BuildEvidenceTests(unittest.TestCase):
             self.evidence()
         self.assertFalse(self.snapshot.exists())
 
+    def test_verified_daemon_upload_must_succeed(self):
+        steps = self.responses[self.jobs]["jobs"][0]["steps"]
+        upload = next(step for step in steps if step["name"] == "Upload verified daemon")
+        for changes in ({"name": "Upload artifacts"}, {"conclusion": "failure"}):
+            with self.subTest(changes=changes), patch.dict(upload, changes), self.assertRaises(
+                    build_evidence.EvidenceError):
+                self.evidence()
+            self.assertFalse(self.snapshot.exists())
+
     def test_rejects_unverified_build_jobs_before_staging(self):
         response = self.responses[self.jobs]
         intel, arm, _, _, unused = response["jobs"]
@@ -348,14 +357,16 @@ class BuildEvidenceTests(unittest.TestCase):
             self.evidence()
         self.assertFalse(self.snapshot.exists())
 
-    def test_refuses_an_incomplete_platform_archive_and_unbound_sbom(self):
+    def test_refuses_unexpected_platform_members_and_unbound_sbom(self):
         entries = self.responses[self.artifacts]["artifacts"]
         payload = entries[0]
         original = (self.downloads / f"{payload['id']}.zip").read_bytes()
-        with patch.dict(payload):
-            self.write_zip(payload, {build_evidence.PACKAGE: "only one binary"})
-            with self.assertRaisesRegex(build_evidence.EvidenceError, "reviewed regular archive members"):
-                self.evidence()
+        daemon = build_evidence.PACKAGE
+        for members in ({f"{daemon}rcv": "recovery"}, {daemon: "daemon", f"{daemon}rcv": "recovery"}):
+            with self.subTest(members=members), patch.dict(payload):
+                self.write_zip(payload, members)
+                with self.assertRaisesRegex(build_evidence.EvidenceError, "reviewed regular archive members"):
+                    self.evidence()
         (self.downloads / f"{payload['id']}.zip").write_bytes(original)
         sbom = next(item for item in entries if item["name"] == build_evidence.SBOM)
         self.write_zip(sbom, {f"{build_evidence.PACKAGE}.spdx.json": '{"spdxVersion":"SPDX-2.3"}'})

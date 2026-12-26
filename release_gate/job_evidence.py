@@ -6,7 +6,7 @@ class EvidenceError(ValueError):
 
 
 JOBS_PATH = "/attempts/1/jobs?per_page=100"
-BUILD_STEPS = {"Build", "Check public trust in the linked daemon", "Upload artifacts"}
+BUILD_STEPS = {"Build", "Check public trust in the linked daemon", "Upload verified daemon"}
 BUILD_JOBS = {
     "build (aarch64-unknown-linux-musl)": ({"self-hosted", "Linux", "X64"}, BUILD_STEPS),
     "build (x86_64-unknown-linux-musl)": (

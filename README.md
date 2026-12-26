@@ -187,15 +187,16 @@ GitHub's artifact metadata before inspecting its members.
 
 The verifier requires the successful first manual Build dispatch at the
 approved source on `main`, the matching Cargo version, and an unused release
-tag. It verifies the four platform archives, the VM host and guest components,
-and the SBOM with the source and version in its SPDX namespace. The
-controller checks the managed Cargo features, the exact OpenMLS source
-for suite `0x0022` and the production dependency links to the ML-KEM and
-ML-DSA implementations. It checks the separate HPKE backend for recovery,
-hybrid Noise, device proofs, relay identity and the TLS provider. Development
-and build dependencies cannot satisfy a production link. The controller
-then rechecks the run, artifact catalog and tag. The new private snapshot
-contains read-only ZIPs and a receipt with their SHA-256 and SHA-512
+tag. It requires the `Upload verified daemon` step and checks that each of
+the four platform archives contains only the managed daemon. It also verifies
+the VM host and guest components and the SBOM with the source and version in
+its SPDX namespace. The controller checks the managed Cargo features, the
+exact OpenMLS source for suite `0x0022` and the production dependency links
+to the ML-KEM and ML-DSA implementations. It checks the separate HPKE
+backend for recovery, hybrid Noise, device proofs, relay identity and the TLS
+provider. Development and build dependencies cannot satisfy a production link.
+The controller then rechecks the run, artifact catalog and tag. The private
+snapshot contains read-only ZIPs and a receipt with their SHA-256 and SHA-512
 digests. The inventory records the declared dependencies. Keep the linked
 provider tests and executable trust checks.
 

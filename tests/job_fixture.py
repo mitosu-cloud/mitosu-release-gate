@@ -11,7 +11,7 @@ def job(number, run, sha, name, labels, steps):
 
 
 def build_jobs(run, sha):
-    steps = ["Build", "Check public trust in the linked daemon", "Upload artifacts"]
+    steps = ["Build", "Check public trust in the linked daemon", "Upload verified daemon"]
     jobs = [
         job(1, run, sha, "build (x86_64-apple-darwin)", ["macOS", "X64"],
             [*steps, "Verify Intel executable architectures"]),

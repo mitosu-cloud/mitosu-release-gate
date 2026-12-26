@@ -26,7 +26,7 @@ MAIN = "main"
 PACKAGE = SOURCE_REPOSITORY.split("/")[-1]
 SBOM = f"{PACKAGE}-release-sbom"
 MEMBERS = {
-    **{f"{PACKAGE}-{target}": {PACKAGE, f"{PACKAGE}rcv"} for target in (*LINUX_TARGETS, *APPLE_TARGETS)},
+    **{f"{PACKAGE}-{target}": {PACKAGE} for target in (*LINUX_TARGETS, *APPLE_TARGETS)},
     **{f"mitosu-runner-vm-init-{target}": {"mitosu-runner-vm-init"} for target in LINUX_TARGETS},
     **{f"mitosu-libkrun-runtime-{target}": {"mitosu-libkrun-host"} for target in (
         "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin",
