@@ -77,7 +77,8 @@ class BuildEvidenceTests(unittest.TestCase):
             root: ["managed-release", "mls-enrolled", "require-pq-coordinator-tls", "require-pq-runtime-pack"],
             "mitosulib": ["mls-enrolled", "require-hybrid-coordinator", "require-hybrid-relay",
                           "require-pq-admission", "require-pq-service-tls"],
-            "coordinator-client": ["require-hybrid-coordinator", "transport-014"],
+            "coordinator-client": ["require-hybrid-coordinator"], "coordinator-proto": [],
+            "tonic": ["tls-aws-lc"], "tonic-prost": [], "tokio-rustls": [],
             "fssync": ["mls-durable", "mls-hybrid-preview"],
             "hpke-rs": ["draft-ietf-hpke-pq", "libcrux"],
             "hpke-rs-rust-crypto": ["experimental"], "ml-kem": [], "ml-dsa": [],
@@ -98,6 +99,9 @@ class BuildEvidenceTests(unittest.TestCase):
                        "comment": "Cargo features: " + json.dumps(sorted(selected))}
             if name.startswith("openmls"):
                 package["sourceInfo"] = f"Cargo source: git+https://github.com/openmls/openmls?rev={revision}#{revision}"
+            if name in ("tonic", "tonic-prost"):
+                package.update(versionInfo="0.14.6",
+                               sourceInfo="Cargo source: registry+https://github.com/rust-lang/crates.io-index")
             packages.append(package)
         links = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
                   "relatedSpdxElement": ids[root]}]
@@ -138,6 +142,21 @@ class BuildEvidenceTests(unittest.TestCase):
                     inventory["packages"][index]["sourceInfo"] = package["sourceInfo"].split("#")[0] + "#" + "0" * 40
                     self.reject_inventory(inventory)
 
+    def test_rejects_a_different_coordinator_transport_series_or_source(self):
+        for name in ("tonic", "tonic-prost"):
+            for field, value in (("versionInfo", "0.12.3"), ("versionInfo", "0.14"), ("sourceInfo", None)):
+                with self.subTest(package=name, field=field, value=value):
+                    inventory = self.inventory()
+                    package = next(item for item in inventory["packages"] if item["name"] == name)
+                    package[field] = value
+                    self.reject_inventory(inventory)
+
+    def test_rejects_two_coordinator_transports(self):
+        inventory = self.inventory()
+        package = next(item for item in inventory["packages"] if item["name"] == "tonic")
+        inventory["packages"].append(dict(package, SPDXID="SPDXRef-Package-999", versionInfo="0.14.5"))
+        self.reject_inventory(inventory)
+
     def test_rejects_feature_text_in_place_of_a_distinct_set(self):
         for value in (None, "managed-release", "Cargo features: [", "Cargo features: {}",
                       'Cargo features: ["x","x"]', "Cargo features: [[]]"):
@@ -170,6 +189,9 @@ class BuildEvidenceTests(unittest.TestCase):
             ("libcrux-kem", "libcrux-ml-kem"), (build_evidence.PACKAGE, "mitosu-noise-hfs"),
             ("mitosu-noise-hfs", "libcrux-ml-kem"), ("mitosu-noise-hfs", "snow"),
             ("coordinator-client", "coordinator-device-proof"), ("coordinator-device-proof", "aws-lc-rs"),
+            ("coordinator-client", "coordinator-proto"), ("coordinator-client", "tonic"),
+            ("coordinator-proto", "tonic"), ("coordinator-proto", "tonic-prost"),
+            ("tonic-prost", "tonic"), ("tonic", "tokio-rustls"), ("tokio-rustls", "rustls"),
             ("fssync-relay-lib", "aws-lc-rs"), ("fssync-service-identity", "aws-lc-rs"),
             ("rustls", "aws-lc-rs"), ("rustls-webpki", "aws-lc-rs"), ("aws-lc-rs", "aws-lc-sys"),
         ):

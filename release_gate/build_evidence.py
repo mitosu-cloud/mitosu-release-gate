@@ -45,11 +45,17 @@ OPENMLS_SOURCE = (
     f"Cargo source: git+https://github.com/openmls/openmls?rev={OPENMLS_REVISION}#{OPENMLS_REVISION}"
 )
 MLS_FEATURE = "draft-ietf-mls-pq-ciphersuites"
+TONIC_VERSION = re.compile(r"0\.14\.[0-9]+")
+CARGO_REGISTRY = "Cargo source: registry+https://github.com/rust-lang/crates.io-index"
 REQUIRED_FEATURES = {
     PACKAGE: {"managed-release", "mls-enrolled", "require-pq-coordinator-tls", "require-pq-runtime-pack"},
     "mitosulib": {"mls-enrolled", "require-hybrid-coordinator", "require-hybrid-relay",
                   "require-pq-admission", "require-pq-service-tls"},
-    "coordinator-client": {"require-hybrid-coordinator", "transport-014"},
+    "coordinator-client": {"require-hybrid-coordinator"},
+    "coordinator-proto": set(),
+    "tonic": {"tls-aws-lc"},
+    "tonic-prost": set(),
+    "tokio-rustls": set(),
     "fssync": {"mls-durable", "mls-hybrid-preview"},
     "hpke-rs": {"draft-ietf-hpke-pq", "libcrux"},
     "hpke-rs-rust-crypto": {"experimental"},
@@ -92,7 +98,11 @@ PRODUCTION_LINKS = {
     "hpke-rs-libcrux": {"libcrux-kem"},
     "libcrux-kem": {"libcrux-ml-kem"},
     "mitosu-noise-hfs": {"libcrux-ml-kem", "snow"},
-    "coordinator-client": {"coordinator-device-proof", "rustls", "rustls-webpki"},
+    "coordinator-client": {"coordinator-device-proof", "coordinator-proto", "tonic", "rustls", "rustls-webpki"},
+    "coordinator-proto": {"tonic", "tonic-prost"},
+    "tonic": {"tokio-rustls"},
+    "tonic-prost": {"tonic"},
+    "tokio-rustls": {"rustls"},
     "coordinator-device-proof": {"aws-lc-rs"},
     "fssync-relay-lib": {"aws-lc-rs"},
     "fssync-service-identity": {"rustls", "aws-lc-rs"},
@@ -136,6 +146,11 @@ def _verify_managed_profile(sbom, version):
         ids.add(key)
         if name.startswith("openmls") and item.get("sourceInfo") != OPENMLS_SOURCE:
             raise EvidenceError("SBOM uses a different OpenMLS revision")
+        if name in ("tonic", "tonic-prost"):
+            release = item.get("versionInfo")
+            if (not isinstance(release, str) or not TONIC_VERSION.fullmatch(release)
+                    or item.get("sourceInfo") != CARGO_REGISTRY):
+                raise EvidenceError(f"SBOM requires the registry release of {name} 0.14")
         if name in REQUIRED_FEATURES:
             if name in required or not REQUIRED_FEATURES[name] <= _managed_features(item):
                 raise EvidenceError(f"SBOM requires one managed configuration for {name}")

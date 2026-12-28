@@ -231,6 +231,12 @@ its artifacts. The separate runtime workflow may appear as a skipped job
 only if it has no steps or runner assignment. The controller rejects older
 private receipts that omit the job records. Update the private verifier
 and the reviewed workflow together when changing job or step names.
+The release SBOM must show that the coordinator client and protocol share
+a single Cargo registry release of Tonic 0.14 with AWS-LC TLS. The checked
+production links connect both packages to Tonic and bind its TLS transport
+to Rustls. The checked links also bind the protocol codec to the same
+transport.
+
 The records establish which jobs GitHub assigned. Worker isolation and
 integrity still need independent review.
 
