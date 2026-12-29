@@ -13,7 +13,7 @@ jobs:
     name: Validate source-free gate
     runs-on:
       group: public-gate-ci
-      labels: [self-hosted, Linux, X64, mitosu-public-gate-ci]
+      labels: [self-hosted, Linux, mitosu-public-gate-ci]
     timeout-minutes: 5
     steps:
       - name: Check out gate policy

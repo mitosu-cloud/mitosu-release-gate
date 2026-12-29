@@ -46,8 +46,9 @@ controller remains fail-closed and authoritative.
   workflow restrictions require a pinned ref and therefore cannot represent
   arbitrary pull-request refs. This group instead contains only independently
   disposable zero-trust runners, has no credential or private/LAN/production
-  access, and uses the unique `mitosu-public-gate-ci` label. The VM is destroyed
-  after each job and the group is never shared with another repository.
+  access, and uses the unique `mitosu-public-gate-ci` label. The Python checks
+  run on either X64 or ARM64 Linux. The VM is destroyed after each job and
+  the group is never shared with another repository.
 - Classic branch protection on `main` requires a current pull-request review,
   CODEOWNERS review and the pinned CI check. Apply it to administrators and
   disallow pull-request bypass, force pushes and branch deletion. The private

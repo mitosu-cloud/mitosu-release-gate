@@ -93,8 +93,7 @@ def check_ci_workflow(text: str) -> None:
         "pull_request:",
         "contents: read",
         "group: public-gate-ci",
-        "mitosu-public-gate-ci",
-        "self-hosted",
+        "labels: [self-hosted, Linux, mitosu-public-gate-ci]",
     )
     for value in required:
         if value not in text:
