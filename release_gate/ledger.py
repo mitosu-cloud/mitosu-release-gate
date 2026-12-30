@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS consumed_release_approvals (
     request_sha512 TEXT NOT NULL,
     kind TEXT NOT NULL,
     environment_id INTEGER NOT NULL,
-    reviewer_id INTEGER NOT NULL,
+    reviewer_id INTEGER,
     consumed_at INTEGER NOT NULL,
     PRIMARY KEY (run_id, run_attempt)
 ) WITHOUT ROWID
@@ -30,7 +30,10 @@ class ReplayError(ValueError):
 
 def initialize_ledger(connection: sqlite3.Connection) -> None:
     """Create the receipt table in private controller storage."""
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(consumed_release_approvals)")}
+    fields = list(connection.execute("PRAGMA table_info(consumed_release_approvals)"))
+    columns = {row[1] for row in fields}
+    if any(row[1] == "reviewer_id" and row[3] for row in fields):
+        raise ReplayError("Operator authorization requires a fresh release authorization database")
     if columns and "request_sha512" not in columns:
         raise ReplayError("The approval ledger requires a fresh release authorization database")
     connection.execute(_SCHEMA)

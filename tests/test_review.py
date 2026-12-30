@@ -21,6 +21,7 @@ FIXTURE_REVIEWER_ID = 123456789
 def github_review(fetch, *, reviewer_ids=(FIXTURE_REVIEWER_ID,)):
     def fixture_policy(kind):
         policy = json.loads(review.POLICY.read_bytes())
+        policy["review_mode"] = "independent"
         policy["allowed_reviewer_ids"] = list(map(str, reviewer_ids))
         return policy, policy["authorizations"][kind]
 
