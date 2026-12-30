@@ -15,9 +15,9 @@ and independently verifies every private release fact before it may act.
 1. Private CI builds and tests an exact private-source commit.
 2. An operator dispatches `Authorize release` with the version, source commit,
    private build run ID, release trust digest and one-time recipient details.
-3. GitHub pauses at the protected `agent-release-approve` environment.
+3. In independent review mode, GitHub pauses at the protected authorization environment.
 4. The private controller supplies a one-time UUID and an ML-KEM-1024 recipient certificate.
-   After review, an isolated self-hosted approval runner creates the canonical
+   After authorization, an isolated self-hosted approval runner creates the canonical
    request, asks GitHub for an OIDC token bound to its digest, and encrypts the
    token to that one-time certificate without writing it to disk.
 5. The private release controller downloads the one-day encrypted artifact,
@@ -32,12 +32,35 @@ and independently verifies every private release fact before it may act.
 Approval is an authorization input, not proof that a build is safe. The private
 controller remains fail-closed and authoritative.
 
+## Release review mode
+
+The policy currently selects `review_mode: operator` for the greenfield
+rollout. The pinned operator can dispatch release and promotion without a
+second reviewer. Configure both authorization environments without mandatory
+reviewers. Repository reviews can still be requested separately.
+
+Operator mode continues to require the pinned repository and environment
+identities, protected main branch, current pinned CI check, completed first
+workflow attempt, allowed dispatcher, exact OIDC-bound request and all private
+build, artifact, signature and promotion evidence. Conflicting environment
+decisions still stop authorization. The receipt stores a null reviewer ID
+when GitHub records no review.
+
+Initialize a fresh private authorization ledger for this greenfield rollout.
+The controller refuses a ledger whose reviewer column requires a value,
+preserving the distinction between an operator dispatch and an independent
+review. No receipts are rewritten.
+
+Select `review_mode: independent` to require recorded approval from a
+different pinned reviewer and the matching GitHub protections. An omitted
+mode retains the independent behavior. Unknown modes are rejected.
+
 ## Required repository configuration
 
 - Repository visibility: public.
 - Actions token default: read-only.
-- Environments: `agent-release-approve` and `agent-release-promote`, each with a
-  required reviewer and deployment branches restricted to `main`.
+- Use both authorization environments pinned in the policy, each restricted
+  to deployments from `main`. Independent mode also requires a reviewer.
 - Runner group `release-approval`, restricted to this repository and the two
   approval workflows. Its disposable runner is isolated from private source,
   signing credentials, production networks, and persistent state; labels are
@@ -49,15 +72,16 @@ controller remains fail-closed and authoritative.
   access, and uses the unique `mitosu-public-gate-ci` label. The Python checks
   run on either X64 or ARM64 Linux. The VM is destroyed after each job and
   the group is never shared with another repository.
-- Classic branch protection on `main` requires a current pull-request review,
-  CODEOWNERS review and the pinned CI check. Apply it to administrators and
+- Classic branch protection on `main` requires the pinned CI check and an
+  up-to-date branch. Independent review mode additionally requires a current
+  pull-request review and CODEOWNERS review. Apply it to administrators and
   disallow pull-request bypass, force pushes and branch deletion. The private
   controller separately pins accepted workflow commits.
 - Each approval environment allows deployments only from `main`, uses its
-  pinned reviewers and environment ID, disables administrator bypass, and
-  has **Prevent self-review** enabled. Every permitted dispatcher needs at
-  least one other pinned reviewer. Set the independently approved GitHub
-  user IDs in the release policy and the corresponding GitHub environments.
+  pinned environment ID and disables administrator bypass. Independent mode
+  additionally requires the pinned reviewers and **Prevent self-review**.
+  Every permitted dispatcher then needs another pinned reviewer. Configure
+  those user IDs in both the release policy and GitHub environments.
 
 Never add repository secrets, private source, product artifacts, deployment
 credentials, signing credentials, or a pull-request-triggered job targeting the

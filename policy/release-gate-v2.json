@@ -11,6 +11,7 @@
   "allowed_reviewer_ids": [
     "1031878"
   ],
+  "review_mode": "operator",
   "required_review_state": "approved",
   "event_name": "workflow_dispatch",
   "ref": "refs/heads/main",

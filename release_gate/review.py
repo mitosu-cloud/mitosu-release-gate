@@ -26,11 +26,11 @@ class ReviewError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class ReviewedApproval:
-    """Verified identity accompanied by the matching GitHub review."""
+    """Verified workflow identity with an optional recorded GitHub review."""
 
     identity: VerifiedOidc
     environment_id: int
-    reviewer_id: int
+    reviewer_id: int | None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -87,6 +87,8 @@ def _policy(kind):
     policy = _json_object(POLICY.read_bytes())
     if not isinstance(kind, str) or kind not in policy["authorizations"]:
         raise ReviewError("Unknown release authorization kind")
+    if policy.get("review_mode", "independent") not in ("independent", "operator"):
+        raise ReviewError("Unknown release review mode")
     return policy, policy["authorizations"][kind]
 
 
@@ -125,9 +127,10 @@ def _check_protections(policy, rule, token):
         for check in _objects(checks.get("checks"))
     ):
         issues.append("main must require the pinned CI check and an up-to-date branch")
+    independent = policy.get("review_mode", "independent") == "independent"
     reviews = _object(protection.get("required_pull_request_reviews"))
     count = reviews.get("required_approving_review_count")
-    if (type(count) is not int or count < 1 or reviews.get("require_code_owner_reviews") is not True
+    if independent and (type(count) is not int or count < 1 or reviews.get("require_code_owner_reviews") is not True
             or reviews.get("dismiss_stale_reviews") is not True
             or any(_object(reviews.get("bypass_pull_request_allowances")).values())):
         issues.append("main must require current pull-request and CODEOWNERS approval without bypass")
@@ -141,16 +144,19 @@ def _check_protections(policy, rule, token):
     rules = _objects(environment.get("protection_rules"))
     reviewer_rules = [entry for entry in rules if entry.get("type") == "required_reviewers"]
     reviewer_rule = reviewer_rules[0] if len(reviewer_rules) == 1 else {}
-    if reviewer_rule.get("prevent_self_review") is not True:
-        issues.append("the approval environment must prevent self-review")
-    reviewers = _objects(reviewer_rule.get("reviewers"))
-    allowed = policy["allowed_reviewer_ids"]
-    if any(not set(allowed).difference({actor}) for actor in policy["allowed_actor_ids"]):
-        issues.append("every permitted dispatcher must have a distinct pinned reviewer")
-    reviewer_ids = [_object(entry.get("reviewer")).get("id") for entry in reviewers if entry.get("type") == "User"]
-    if (len(reviewers) != len(allowed) or any(type(value) is not int for value in reviewer_ids)
-            or sorted(map(str, reviewer_ids)) != sorted(allowed)):
-        issues.append("the approval environment must require the pinned GitHub reviewers")
+    if independent:
+        if reviewer_rule.get("prevent_self_review") is not True:
+            issues.append("the approval environment must prevent self-review")
+        reviewers = _objects(reviewer_rule.get("reviewers"))
+        allowed = policy["allowed_reviewer_ids"]
+        if any(not set(allowed).difference({actor}) for actor in policy["allowed_actor_ids"]):
+            issues.append("every permitted dispatcher must have a distinct pinned reviewer")
+        reviewer_ids = [_object(entry.get("reviewer")).get("id") for entry in reviewers if entry.get("type") == "User"]
+        if (len(reviewers) != len(allowed) or any(type(value) is not int for value in reviewer_ids)
+                or sorted(map(str, reviewer_ids)) != sorted(allowed)):
+            issues.append("the approval environment must require the pinned GitHub reviewers")
+    elif reviewer_rules:
+        issues.append("operator mode requires an environment without mandatory reviewers")
     scope = _object(environment.get("deployment_branch_policy"))
     policies = _objects(branches.get("branch_policies"))
     if (scope.get("protected_branches") is not False or scope.get("custom_branch_policies") is not True
@@ -191,6 +197,9 @@ def _check_run(run, approval, request, policy, rule, branch):
 
 
 def _reviewer(history, policy, rule, dispatcher_id):
+    independent = policy.get("review_mode", "independent") == "independent"
+    if not independent and str(dispatcher_id) not in policy["allowed_actor_ids"]:
+        raise ReviewError("The dispatcher is outside the pinned operator policy")
     approved = set()
     for review in _objects(history):
         if not any(
@@ -202,10 +211,12 @@ def _reviewer(history, policy, rule, dispatcher_id):
             raise ReviewError("GitHub records a conflicting decision for the approval environment")
         user = _object(review.get("user"))
         reviewer_id = user.get("id")
-        if user.get("type") == "User" and _id(reviewer_id, dispatcher_id):
+        if independent and user.get("type") == "User" and _id(reviewer_id, dispatcher_id):
             raise ReviewError("The workflow dispatcher cannot approve their own run")
         if user.get("type") == "User" and type(reviewer_id) is int and str(reviewer_id) in policy["allowed_reviewer_ids"]:
             approved.add(reviewer_id)
+    if not independent and not approved:
+        return None
     if len(approved) != 1:
         raise ReviewError("GitHub does not record one approved review by a pinned reviewer")
     return approved.pop()
